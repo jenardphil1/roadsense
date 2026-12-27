@@ -21,20 +21,6 @@ Read `CLAUDE.md` for project architecture, platform separation, and verification
 | ci-security-scanning-with-strix | [ci-security-scanning-with-strix](.agents/skills/ci-security-scanning-with-strix/SKILL.md) |
 | find-security-vulnerabilities-in-code | [find-security-vulnerabilities-in-code](.agents/skills/find-security-vulnerabilities-in-code/SKILL.md) |
 | fix-security-vulnerabilities-with-strix | [fix-security-vulnerabilities-with-strix](.agents/skills/fix-security-vulnerabilities-with-strix/SKILL.md) |
-| honey | [honey](.agents/skills/honey/SKILL.md) |
-| honey-ccr | [honey-ccr](.agents/skills/honey-ccr/SKILL.md) |
-| honey-chat | [honey-chat](.agents/skills/honey-chat/SKILL.md) |
-| honey-compress | [honey-compress](.agents/skills/honey-compress/SKILL.md) |
-| honey-debt | [honey-debt](.agents/skills/honey-debt/SKILL.md) |
-| honey-design | [honey-design](.agents/skills/honey-design/SKILL.md) |
-| honey-eco | [honey-eco](.agents/skills/honey-eco/SKILL.md) |
-| honey-gain | [honey-gain](.agents/skills/honey-gain/SKILL.md) |
-| honey-hive | [honey-hive](.agents/skills/honey-hive/SKILL.md) |
-| honey-loop | [honey-loop](.agents/skills/honey-loop/SKILL.md) |
-| honey-memory | [honey-memory](.agents/skills/honey-memory/SKILL.md) |
-| honey-px | [honey-px](.agents/skills/honey-px/SKILL.md) |
-| honey-review | [honey-review](.agents/skills/honey-review/SKILL.md) |
-| honey-superpowers | [honey-superpowers](.agents/skills/honey-superpowers/SKILL.md) |
 | managed-pentesting-with-strix | [managed-pentesting-with-strix](.agents/skills/managed-pentesting-with-strix/SKILL.md) |
 | owasp-top-10-testing | [owasp-top-10-testing](.agents/skills/owasp-top-10-testing/SKILL.md) |
 | penetration-testing-with-strix | [penetration-testing-with-strix](.agents/skills/penetration-testing-with-strix/SKILL.md) |
@@ -45,6 +31,7 @@ Read `CLAUDE.md` for project architecture, platform separation, and verification
 
 | Skill | Instructions |
 | --- | --- |
+| ponytail | [ponytail](C:/Users/jenar/.codex/skills/ponytail/SKILL.md) |
 | imagegen | [imagegen](C:/Users/jenar/.codex/skills/.system/imagegen/SKILL.md) |
 | openai-docs | [openai-docs](C:/Users/jenar/.codex/skills/.system/openai-docs/SKILL.md) |
 | skill-creator | [skill-creator](C:/Users/jenar/.codex/skills/.system/skill-creator/SKILL.md) |

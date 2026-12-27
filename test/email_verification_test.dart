@@ -1,13 +1,13 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:my_flutter_app/app_design.dart';
 import 'package:my_flutter_app/auth_screen.dart';
 import 'package:my_flutter_app/email_verification_client.dart';
 import 'package:my_flutter_app/email_verification_view.dart';
+
+import 'test_fonts.dart';
 
 class FakeVerificationBackend implements EmailVerificationBackend {
   EmailVerificationStatus status;
@@ -108,17 +108,7 @@ class FakeVerificationBackend implements EmailVerificationBackend {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUpAll(() async {
-    final font = File('C:/Windows/Fonts/arial.ttf');
-    if (await font.exists()) {
-      final bytes = await font.readAsBytes();
-      for (final family in ['Roboto', 'monospace']) {
-        final loader = FontLoader(family)
-          ..addFont(Future.value(ByteData.sublistView(bytes)));
-        await loader.load();
-      }
-    }
-  });
+  setUpAll(loadTestFonts);
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});

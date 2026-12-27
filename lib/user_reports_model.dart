@@ -1,3 +1,4 @@
+import 'report_status.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dpwh_standards.dart';
 import 'pending_report_queue.dart';
@@ -38,9 +39,8 @@ class UserReportListItem {
   bool get isLocal => localRecord != null;
   bool get isCloud => localRecord == null;
 
-  String get status => isLocal
-      ? localRecord!.syncState.name
-      : ((data['status'] as String?) ?? 'pending').toLowerCase();
+  String get status =>
+      isLocal ? localRecord!.syncState.name : reportStatus(data);
 }
 
 /// Summary and partitioned lists for My Reports.
@@ -103,7 +103,7 @@ MergedUserReports mergeUserReports({
       continue;
     }
     cloudIds.add(doc.id);
-    final status = (doc.data['status'] as String? ?? 'pending').toLowerCase();
+    final status = reportStatus(doc.data);
     final item = UserReportListItem(
       id: doc.id,
       data: doc.data,

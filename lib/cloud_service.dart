@@ -1,15 +1,19 @@
+import 'report_status.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show ValueNotifier, debugPrint, kIsWeb;
+import 'package:flutter/foundation.dart' show ValueNotifier, debugPrint, kDebugMode, kIsWeb;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:http/http.dart' as http;
+import 'admin_report_query.dart' show AdminReportRow;
 import 'dpwh_standards.dart';
 import 'email_verification_client.dart';
 import 'functions_client.dart';
+import 'google_account_picker.dart';
 import 'upload_error.dart';
 
 /// Geographical Local Government Unit (LGU) location details
@@ -18,12 +22,14 @@ class LguLocationInfo {
   final String city;
   final String province;
   final String formattedAddress;
+  final String roadName;
 
   const LguLocationInfo({
     required this.barangay,
     required this.city,
     required this.province,
     this.formattedAddress = '',
+    this.roadName = '',
   });
 
   bool get isValid =>
@@ -35,6 +41,7 @@ class LguLocationInfo {
     'city': city,
     'province': province,
     'formattedAddress': formattedAddress,
+    if (roadName.isNotEmpty) 'roadName': roadName,
   };
 }
 
@@ -155,6 +162,35 @@ Future<String> uploadReportImageWithSignedUrl({
     if (ownsClient) {
       client.close();
     }
+  }
+}
+
+/// Scoped to one open repair dialog. Retrying a failed save should only send
+/// photos that have changed or were not uploaded successfully.
+class RepairUploads {
+  final _saved =
+      <
+        String,
+        ({String actor, String reportId, Uint8List bytes, String url})
+      >{};
+
+  Future<String> upload({
+    required String actor,
+    required String reportId,
+    required String stage,
+    required Uint8List bytes,
+    required Future<String> Function() send,
+  }) async {
+    final saved = _saved[stage];
+    if (saved != null &&
+        saved.actor == actor &&
+        saved.reportId == reportId &&
+        identical(saved.bytes, bytes)) {
+      return saved.url;
+    }
+    final url = await send();
+    _saved[stage] = (actor: actor, reportId: reportId, bytes: bytes, url: url);
+    return url;
   }
 }
 
@@ -348,22 +384,23 @@ class CloudService {
         // On web (desktop & mobile browsers):
         try {
           cred = await _auth.signInWithPopup(googleProvider);
-        } catch (popupError) {
-          print(
-            '[Auth] Popup sign in failed/blocked ($popupError). Trying redirect...',
-          );
-          try {
-            await _auth.signInWithRedirect(googleProvider);
+        } on FirebaseAuthException catch (popupError) {
+          final code = popupError.code.replaceFirst(RegExp(r'^auth/'), '');
+          if (code == 'popup-closed-by-user' ||
+              code == 'cancelled-popup-request' ||
+              code == 'web-context-cancelled') {
             return null;
-          } catch (redirectError) {
-            print('[Auth] Redirect fallback error: $redirectError');
-            rethrow;
           }
+          if (code != 'popup-blocked') rethrow;
+          await _auth.signInWithRedirect(googleProvider);
+          return null;
         }
       } else {
         // On mobile native (Android / iOS):
         try {
-          final GoogleSignInAccount? googleUser = await _googleSignIn.signIn();
+          final GoogleSignInAccount? googleUser = await pickGoogleAccount(
+            _googleSignIn.signIn,
+          );
           if (googleUser == null) return null; // User cancelled flow
 
           final GoogleSignInAuthentication googleAuth =
@@ -375,24 +412,15 @@ class CloudService {
           cred = await _auth.signInWithCredential(credential);
         } catch (nativeGoogleError) {
           final errStr = nativeGoogleError.toString();
-          print('[Auth] Native Google Sign-In error: $errStr');
           // If native Google Play Services fails due to missing SHA-1 registration (ApiException: 10)
           // or developer setup mismatch, fall back gracefully to browser OAuth provider
           if (errStr.contains('ApiException: 10') ||
               errStr.contains('DEVELOPER_ERROR') ||
-              errStr.contains('12500') ||
-              errStr.contains('sign_in_failed')) {
-            print(
-              '[Auth] Falling back to OAuth provider (browser / Custom Tabs)...',
-            );
-            try {
-              cred = await _auth.signInWithProvider(googleProvider);
-            } catch (fallbackError) {
-              print(
-                '[Auth] OAuth provider fallback also failed: $fallbackError',
-              );
-              rethrow;
+              errStr.contains('12500')) {
+            if (kDebugMode) {
+              debugPrint('[Auth] Falling back to browser Google sign-in.');
             }
+            cred = await _auth.signInWithProvider(googleProvider);
           } else {
             rethrow;
           }
@@ -417,7 +445,7 @@ class CloudService {
       }
       return cred;
     } catch (e) {
-      print('Google Sign-In Error: $e');
+      if (kDebugMode) debugPrint('Google Sign-In failed: ${e.runtimeType}');
       rethrow;
     }
   }
@@ -500,14 +528,18 @@ class CloudService {
   }
 
   /// Get current user role ('super_admin', 'admin', or 'user')
-  Future<String> getUserRole(String uid) async {
+  Future<String> getUserRole(
+    String uid, {
+    Duration timeout = const Duration(milliseconds: 1500),
+  }) async {
     final user = _auth.currentUser;
     if (user == null || user.uid != uid) return 'user';
     try {
       final doc = await _usersCollection
           .doc(uid)
           .get()
-          .timeout(const Duration(milliseconds: 1500));
+          .timeout(timeout);
+      if (_auth.currentUser?.uid != uid) return 'user';
       if (doc.exists && doc.data() != null) {
         final data = doc.data() as Map<String, dynamic>;
         final role = data['role'] as String? ?? 'user';
@@ -515,8 +547,8 @@ class CloudService {
             ? role
             : 'user';
       }
-    } catch (e) {
-      // Fast fallback to 'user' so map screen loads instantly with 0 delay
+    } catch (_) {
+      // Fail closed if the account role cannot be verified.
     }
     return 'user';
   }
@@ -660,7 +692,7 @@ class CloudService {
         return data['autoAcceptPotholes'] as bool? ?? false;
       }
     } catch (e) {
-      print('Error getting auto-accept setting: $e');
+      if (kDebugMode) debugPrint('Error getting auto-accept setting: $e');
     }
     return false;
   }
@@ -691,7 +723,10 @@ class CloudService {
     String? city,
     String? province,
     String? formattedAddress,
+    String? roadName,
     String? note,
+    String? imageDHash,
+    double? gpsAccuracyMeters,
   }) async {
     final rawUser = _requireSignedIn();
     if (!isGoogleAuthUser(rawUser) && !rawUser.emailVerified) {
@@ -778,7 +813,13 @@ class CloudService {
         return ref;
       }
     }
-    await ref.set({
+    final cleanDHash = imageDHash?.trim();
+    final hasValidAccuracy =
+        gpsAccuracyMeters != null &&
+        gpsAccuracyMeters.isFinite &&
+        gpsAccuracyMeters >= 0 &&
+        gpsAccuracyMeters <= 5000;
+    final payload = <String, dynamic>{
       'latitude': location.latitude,
       'longitude': location.longitude,
       'imageUrl': imageUrl,
@@ -798,13 +839,30 @@ class CloudService {
       if (province != null && province.isNotEmpty) 'province': province,
       if (formattedAddress != null && formattedAddress.isNotEmpty)
         'formattedAddress': formattedAddress,
+      if (roadName != null && roadName.isNotEmpty && roadName.length <= 256)
+        'roadName': roadName,
       if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+      if (cleanDHash != null && cleanDHash.isNotEmpty) 'imageDHash': cleanDHash,
+      if (hasValidAccuracy) 'gpsAccuracyMeters': gpsAccuracyMeters,
       'reporterUid': reporterUid,
       'reporterEmail': reporterEmail,
       'reporterName': reporterName,
       'reporterPhotoUrl': reporterPhotoUrl,
       'timestamp': FieldValue.serverTimestamp(),
-    });
+    };
+    try {
+      await ref.set(payload);
+    } on FirebaseException catch (e) {
+      if (e.code == 'permission-denied' &&
+          (payload.containsKey('imageDHash') ||
+              payload.containsKey('gpsAccuracyMeters'))) {
+        payload.remove('imageDHash');
+        payload.remove('gpsAccuracyMeters');
+        await ref.set(payload);
+      } else {
+        rethrow;
+      }
+    }
     return ref;
   }
 
@@ -882,6 +940,9 @@ class CloudService {
           city: city.isNotEmpty ? city : 'Bulacan District',
           province: province.isNotEmpty ? province : 'Bulacan',
           formattedAddress: formatted,
+          roadName: (addr['road'] ?? addr['pedestrian'] ?? '')
+              .toString()
+              .trim(),
         );
 
         if (_lguCache.length > 500) _lguCache.clear();
@@ -897,7 +958,6 @@ class CloudService {
       formattedAddress:
           '${point.latitude.toStringAsFixed(5)}, ${point.longitude.toStringAsFixed(5)}',
     );
-    _lguCache[key] = fallback;
     return fallback;
   }
 
@@ -1037,7 +1097,60 @@ class CloudService {
     return _potholesCollection.where('reporterUid', isEqualTo: uid).snapshots();
   }
 
-  /// Admin Action: Update status of a pothole ('approved', 'rejected', 'pending', or 'deleted')
+  Stream<QuerySnapshot> streamFixedPotholes() => _potholesCollection
+      .where('status', whereIn: const ['fixed', 'resolved', 'closed'])
+      .snapshots();
+
+  Future<void> setPotholeFixed(
+    String docId, {
+    required bool fixed,
+    Uint8List? beforePhoto,
+    Uint8List? afterPhoto,
+    RepairUploads? uploads,
+  }) async {
+    final actor = _requireVerifiedUser().uid;
+    await _requireRole(const {'admin', 'super_admin'});
+    final ref = _potholesCollection.doc(docId);
+    // Give the crew's evidence its own media ID. The citizen owns the
+    // original blob, which must never be overwritten by a repair upload.
+    final evidenceId = _potholesCollection.doc().id;
+    Future<String?> upload(Uint8List? bytes, String stage) async {
+      if (!fixed || bytes == null) return null;
+      if (_auth.currentUser?.uid != actor) throw StateError('Account changed');
+      return (uploads ?? RepairUploads()).upload(
+        actor: actor,
+        reportId: docId,
+        stage: stage,
+        bytes: bytes,
+        send: () =>
+            uploadReportImage(bytes, reportId: 'repair_${evidenceId}_$stage'),
+      );
+    }
+
+    // Upload outside the retried transaction. Neither upload on its own
+    // changes the report's status or removes a hazard from the map.
+    final beforeUrl = await upload(beforePhoto, 'before');
+    final afterUrl = await upload(afterPhoto, 'after');
+    if (_auth.currentUser?.uid != actor) throw StateError('Account changed');
+    await FirebaseFirestore.instance.runTransaction((transaction) async {
+      final data = (await transaction.get(ref)).data();
+      if (_auth.currentUser?.uid != actor) throw StateError('Account changed');
+      if (data == null) throw StateError('Report no longer exists.');
+      transaction.update(
+        ref,
+        repairStatusUpdate(
+          data as Map<String, dynamic>,
+          fixed: fixed,
+          actor: actor,
+          beforeUrl: beforeUrl,
+          afterUrl: afterUrl,
+          timestamp: FieldValue.serverTimestamp(),
+        ),
+      );
+    });
+  }
+
+  /// Admin Action: Update status of a pothole ('approved', 'rejected', 'pending', 'merged', or 'deleted')
   Future<void> updatePotholeStatus(
     String docId,
     String newStatus, {
@@ -1048,6 +1161,7 @@ class CloudService {
       'approved',
       'rejected',
       'pending',
+      'merged',
       'deleted',
     }.contains(newStatus)) {
       throw ArgumentError.value(newStatus, 'newStatus', 'Unsupported status');
@@ -1066,6 +1180,122 @@ class CloudService {
       updates['rejectionReason'] = FieldValue.delete();
     }
     await _potholesCollection.doc(docId).update(updates);
+  }
+
+  /// Combines [secondary] into [primary] as an additional angle photo + detection
+  /// evidence without altering [primary.status].
+  Future<void> combineDuplicateReport({
+    required AdminReportRow primary,
+    required AdminReportRow secondary,
+    double? distanceMeters,
+    String? adminNote,
+  }) async {
+    await _requireRole(const {'admin', 'super_admin'});
+    if (primary.id == secondary.id) {
+      throw ArgumentError('Cannot combine a report into itself.');
+    }
+    final actor = _auth.currentUser?.email ?? _auth.currentUser?.uid ?? 'admin';
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    final evidenceEntry = <String, dynamic>{
+      'sourceReportId': secondary.id,
+      'imageUrl': secondary.imageUrl,
+      'defectLabel': secondary.defectLabel,
+      'dpwhCode': secondary.dpwhCode,
+      if (secondary.defectClass != null)
+        'classId': secondary.defectClass!.classId,
+      'detections': secondary.detections,
+      if (secondary.maxConfidence != null)
+        'maxConfidence': secondary.maxConfidence,
+      'reporterName': secondary.reporterName,
+      'reporterUid': secondary.reporterUid,
+      if (secondary.timestamp != null)
+        'timestamp': secondary.timestamp!.toUtc().toIso8601String(),
+      if (secondary.location != null) 'latitude': secondary.location!.latitude,
+      if (secondary.location != null)
+        'longitude': secondary.location!.longitude,
+      if (distanceMeters != null && distanceMeters.isFinite)
+        'distanceMeters': distanceMeters,
+      'combinedAt': nowIso,
+      'combinedBy': actor,
+      if (adminNote != null && adminNote.trim().isNotEmpty)
+        'note': adminNote.trim(),
+    };
+
+    // Merge unique detection boxes across angles (preserving existing primary boxes).
+    final mergedDetections = <Map<String, dynamic>>[
+      for (final d in primary.detections)
+        if (d['sourceReportId'] != secondary.id) d,
+      for (final d in secondary.detections)
+        {...d, 'sourceReportId': secondary.id},
+    ];
+    final cappedDetections = mergedDetections.length > 50
+        ? mergedDetections.sublist(0, 50)
+        : mergedDetections;
+
+    final primaryLabelLower = primary.defectLabel.trim().toLowerCase();
+    final additionalSet = <String>{
+      for (final s in primary.additionalDefectClasses)
+        if (s.trim().isNotEmpty && s.trim().toLowerCase() != primaryLabelLower)
+          s.trim(),
+      for (final label in secondary.allDistinctDetectionsLabels)
+        if (label.trim().isNotEmpty &&
+            label.trim().toLowerCase() != primaryLabelLower)
+          label.trim(),
+    };
+
+    final extraCount = secondary.detections.isNotEmpty
+        ? secondary.detections.length
+        : 1;
+    final updatedCount = math.min(
+      100,
+      math.max(primary.potholeCount, primary.potholeCount + extraCount),
+    );
+
+    final batch = FirebaseFirestore.instance.batch();
+    batch.update(_potholesCollection.doc(primary.id), {
+      'combinedEvidence': FieldValue.arrayUnion([evidenceEntry]),
+      'detections': cappedDetections,
+      'additionalDefectClasses': additionalSet.toList(),
+      'corroborationCount': FieldValue.increment(1),
+      'mergedReportIds': FieldValue.arrayUnion([secondary.id]),
+      'potholeCount': updatedCount,
+      'lastCombinedAt': FieldValue.serverTimestamp(),
+      'lastCombinedBy': actor,
+    });
+    batch.update(_potholesCollection.doc(secondary.id), {
+      'status': 'merged',
+      'mergedIntoId': primary.id,
+      'mergedAt': FieldValue.serverTimestamp(),
+      'mergedBy': actor,
+      'moderatedAt': FieldValue.serverTimestamp(),
+      'moderatedBy': actor,
+      'rejectionReason': FieldValue.delete(),
+    });
+    await batch.commit();
+  }
+
+  /// Records that two reports are NOT duplicates of each other.
+  /// Strictly leaves both reports' moderation statuses untouched.
+  Future<void> markReportsNotDuplicate({
+    required String reportIdA,
+    required String reportIdB,
+  }) async {
+    await _requireRole(const {'admin', 'super_admin'});
+    if (reportIdA == reportIdB) return;
+    final actor = _auth.currentUser?.email ?? _auth.currentUser?.uid ?? 'admin';
+    final batch = FirebaseFirestore.instance.batch();
+    batch.update(_potholesCollection.doc(reportIdA), {
+      'notDuplicateIds': FieldValue.arrayUnion([reportIdB]),
+      'duplicateReviewedAt': FieldValue.serverTimestamp(),
+      'duplicateReviewedBy': actor,
+    });
+    batch.update(_potholesCollection.doc(reportIdB), {
+      'notDuplicateIds': FieldValue.arrayUnion([reportIdA]),
+      'duplicateReviewedAt': FieldValue.serverTimestamp(),
+      'duplicateReviewedBy': actor,
+    });
+    await batch.commit();
   }
 
   /// Action: Edit an existing pothole report (severity, count, coordinates, notes)

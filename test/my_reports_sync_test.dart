@@ -56,11 +56,13 @@ void main() {
 
       final outboxDir = Directory('${dir.path}/outbox');
       final queue1 = PendingReportQueue(outboxDir);
-      final reportId = await queue1.enqueue(
-        'user-a',
-        imgFile.path,
-        _sampleReportPayload(note: 'Offline capture'),
-      );
+      final reportId = (await tester.runAsync(
+        () => queue1.enqueue(
+          'user-a',
+          imgFile.path,
+          _sampleReportPayload(note: 'Offline capture'),
+        ),
+      ))!;
 
       // Cloud stream emits an error (simulating offline/unavailable Firestore).
       final cloudController =
@@ -132,11 +134,9 @@ void main() {
 
       final outboxDir = Directory('${dir.path}/outbox');
       final queue = PendingReportQueue(outboxDir);
-      final reportId = await queue.enqueue(
-        'user-a',
-        imgFile.path,
-        _sampleReportPayload(),
-      );
+      final reportId = (await tester.runAsync(
+        () => queue.enqueue('user-a', imgFile.path, _sampleReportPayload()),
+      ))!;
 
       // Simulate an initial upload failure carrying a credential-bearing URL that MUST be redacted.
       await queue.flush('user-a', (_) async {
@@ -233,10 +233,12 @@ void main() {
       imgFile.writeAsBytesSync(_valid1x1Png);
 
       final queue = PendingReportQueue(Directory('${dir.path}/outbox'));
-      await queue.enqueue(
-        'user-a',
-        imgFile.path,
-        _sampleReportPayload(note: 'User A private report'),
+      await tester.runAsync(
+        () => queue.enqueue(
+          'user-a',
+          imgFile.path,
+          _sampleReportPayload(note: 'User A private report'),
+        ),
       );
 
       final cloudController =

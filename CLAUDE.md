@@ -34,7 +34,6 @@ Claude has direct access to the following skills configured in `.claude/skills/`
 
 ### UI/UX & Design:
 - **`ui-ux-pro-max`**: Design intelligence for web, mobile, typography, and color tokens.
-- **`honey-design`**: Dense, high-polish CSS and responsive UI styling.
 
 ### Security & Penetration Testing (Strix):
 - **`find-security-vulnerabilities-in-code`**: White-box AI code review.
@@ -47,8 +46,8 @@ Claude has direct access to the following skills configured in `.claude/skills/`
 - **`ci-security-scanning-with-strix`**: Pipeline scanning and PR review.
 - **`managed-pentesting-with-strix`**: Cloud pentesting API integration.
 
-### Token & Code Efficiency (Honey Suite):
-- **`honey`**, **`honey-chat`**, **`honey-review`**, **`honey-memory`**, **`honey-superpowers`**, **`honey-loop`**, **`honey-ccr`**, **`honey-px`**, **`honey-eco`**, **`honey-debt`**, **`honey-compress`**, **`honey-gain`**, **`honey-hive`**.
+### Code Efficiency
+- Use Ponytail for focused changes and concise reporting.
 
 ## Complete skills catalog
 

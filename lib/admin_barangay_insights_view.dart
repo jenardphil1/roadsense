@@ -115,10 +115,16 @@ class _AdminBarangayInsightsViewState extends State<AdminBarangayInsightsView> {
     final visible = _filteredRows();
     final val = widget.insights.validation;
 
-    return SingleChildScrollView(
-      padding: WebDesign.pageInsets(width),
-      child: CenteredMaxWidth(
-        child: Column(
+    return LayoutBuilder(
+      builder: (context, viewportConstraints) {
+        final layoutWidth = viewportConstraints.maxWidth.isFinite
+            ? viewportConstraints.maxWidth
+            : width;
+        final isCompact = AdminLayout.isCompact(layoutWidth);
+        return SingleChildScrollView(
+          padding: AdminLayout.pagePadding(layoutWidth),
+          child: CenteredMaxWidth(
+            child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // Coverage Overview Metrics
@@ -376,9 +382,8 @@ class _AdminBarangayInsightsViewState extends State<AdminBarangayInsightsView> {
                         children: [
                           search,
                           const SizedBox(height: WebDesign.space3),
-                          Wrap(
-                            spacing: WebDesign.space2,
-                            runSpacing: WebDesign.space2,
+                          AdminHorizontalFilterStrip(
+                            isCompact: isCompact,
                             children: [
                               for (final tab in _BarangayScopeTab.values)
                                 ChoiceChip(
@@ -415,6 +420,8 @@ class _AdminBarangayInsightsViewState extends State<AdminBarangayInsightsView> {
           ],
         ),
       ),
+        );
+      },
     );
   }
 

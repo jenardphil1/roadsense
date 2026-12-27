@@ -6,11 +6,13 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 
 import 'admin_barangay_insights_view.dart';
+import 'admin_duplicates_view.dart';
 import 'admin_forecast_metrics.dart';
 import 'admin_map_view.dart';
 import 'admin_overview_view.dart';
 import 'admin_report_query.dart';
 import 'admin_review_queue_view.dart';
+import 'admin_shared_widgets.dart' show AdminLayout;
 import 'admin_trash_view.dart';
 import 'admin_users_settings_view.dart';
 import 'app_settings.dart';
@@ -23,6 +25,7 @@ import 'web_design.dart';
 enum _AdminSection {
   overview('Monitoring', 'Overview'),
   queue('Moderation', 'Review Queue'),
+  duplicates('Moderation', 'Duplicates & Combine'),
   map('Spatial', 'Admin Map'),
   barangay('Governance', 'Barangay Insights'),
   trash('Archive', 'Trash'),
@@ -327,8 +330,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         d.data() as Map<String, dynamic>? ?? const {},
                       ),
                 ];
-                final activeRows = allRows
-                    .where((r) => r.status != AdminReportStatus.deleted)
+                final reviewRows = allRows
+                    .where(
+                      (r) =>
+                          r.status != AdminReportStatus.deleted &&
+                          r.status != AdminReportStatus.merged,
+                    )
+                    .toList();
+                final activeRows = reviewRows
+                    .where((r) => r.status != AdminReportStatus.fixed)
                     .toList();
                 final trashedRows = allRows
                     .where((r) => r.status == AdminReportStatus.deleted)
@@ -338,6 +348,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     .length;
 
                 final priorities = ApprovalPriority.rankAll(docs);
+                final duplicateCandidates = computeRobustDuplicateCandidates(
+                  activeRows,
+                );
                 final insights = computeAdminBarangayInsights(activeRows);
                 final adminPosLatLng = _adminPosition != null
                     ? LatLng(
@@ -350,13 +363,18 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   stream: CloudService.instance.streamAutoAcceptSetting(),
                   builder: (context, autoSnap) {
                     final isAutoAccept = autoSnap.data ?? false;
-                    final viewportWidth = MediaQuery.sizeOf(context).width;
+                    final viewport = MediaQuery.sizeOf(context);
+                    final isShortLandscape = AdminLayout.isShortLandscape(
+                      viewport,
+                    );
                     final isDesktop =
-                        viewportWidth >= WebDesign.desktopBreakpoint;
+                        !isShortLandscape &&
+                        viewport.width >= WebDesign.desktopBreakpoint;
 
                     final sidebar = _AdminSidebar(
                       section: _section,
                       pendingCount: pendingCount,
+                      duplicateCount: duplicateCandidates.length,
                       activeCount: activeRows.length,
                       trashedCount: trashedRows.length,
                       displayName: user?.displayName ?? 'Administrator',
@@ -381,6 +399,103 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     return Scaffold(
                       backgroundColor: WebDesign.bg(isDark),
                       drawer: isDesktop ? null : Drawer(child: sidebar),
+                      bottomNavigationBar: isDesktop || isShortLandscape
+                          ? null
+                          : Builder(
+                              builder: (navContext) {
+                                final selectedIndex = switch (_section) {
+                                  _AdminSection.overview => 0,
+                                  _AdminSection.queue => 1,
+                                  _AdminSection.duplicates => 2,
+                                  _AdminSection.map => 3,
+                                  _AdminSection.barangay ||
+                                  _AdminSection.trash ||
+                                  _AdminSection.usersSettings => 4,
+                                };
+                                return NavigationBar(
+                                  height: 64,
+                                  selectedIndex: selectedIndex,
+                                  labelBehavior: NavigationDestinationLabelBehavior
+                                      .alwaysShow,
+                                  onDestinationSelected: (idx) {
+                                    if (idx == 4) {
+                                      Scaffold.of(navContext).openDrawer();
+                                      return;
+                                    }
+                                    final next = switch (idx) {
+                                      0 => _AdminSection.overview,
+                                      1 => _AdminSection.queue,
+                                      2 => _AdminSection.duplicates,
+                                      3 => _AdminSection.map,
+                                      _ => _AdminSection.overview,
+                                    };
+                                    setState(() {
+                                      if (next == _AdminSection.map) {
+                                        _mapFilter = _defaultMapFilter;
+                                        _selectedReportId = null;
+                                        _mapFocusTarget = null;
+                                      }
+                                      _section = next;
+                                    });
+                                  },
+                                  destinations: [
+                                    const NavigationDestination(
+                                      icon: Icon(Icons.dashboard_outlined),
+                                      selectedIcon: Icon(
+                                        Icons.dashboard_rounded,
+                                      ),
+                                      label: 'Overview',
+                                    ),
+                                    NavigationDestination(
+                                      icon: Badge(
+                                        isLabelVisible: pendingCount > 0,
+                                        label: Text('$pendingCount'),
+                                        child: const Icon(Icons.inbox_outlined),
+                                      ),
+                                      selectedIcon: Badge(
+                                        isLabelVisible: pendingCount > 0,
+                                        label: Text('$pendingCount'),
+                                        child: const Icon(Icons.inbox_rounded),
+                                      ),
+                                      label: 'Queue',
+                                    ),
+                                    NavigationDestination(
+                                      icon: Badge(
+                                        isLabelVisible:
+                                            duplicateCandidates.isNotEmpty,
+                                        label: Text(
+                                          '${duplicateCandidates.length}',
+                                        ),
+                                        child: const Icon(
+                                          Icons.compare_outlined,
+                                        ),
+                                      ),
+                                      selectedIcon: Badge(
+                                        isLabelVisible:
+                                            duplicateCandidates.isNotEmpty,
+                                        label: Text(
+                                          '${duplicateCandidates.length}',
+                                        ),
+                                        child: const Icon(
+                                          Icons.compare_rounded,
+                                        ),
+                                      ),
+                                      label: 'Duplicates',
+                                    ),
+                                    const NavigationDestination(
+                                      icon: Icon(Icons.map_outlined),
+                                      selectedIcon: Icon(Icons.map_rounded),
+                                      label: 'Map',
+                                    ),
+                                    const NavigationDestination(
+                                      icon: Icon(Icons.menu_rounded),
+                                      selectedIcon: Icon(Icons.menu_rounded),
+                                      label: 'More',
+                                    ),
+                                  ],
+                                );
+                              },
+                            ),
                       body: Row(
                         children: [
                           if (isDesktop) sidebar,
@@ -497,7 +612,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                       },
                                     ),
                                     _AdminSection.queue => AdminReviewQueueView(
-                                      activeRows: activeRows,
+                                      activeRows: reviewRows,
                                       priorities: priorities,
                                       filter: _queueFilter,
                                       onFilterChanged: (next) =>
@@ -515,9 +630,49 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                       onLocateOnMap: _focusMapOnReport,
                                       onSoftDelete: _handleSoftDelete,
                                       onBulkSoftDelete: _handleBulkSoftDelete,
+                                      duplicateCount:
+                                          duplicateCandidates.length,
+                                      onOpenDuplicates: () => setState(
+                                        () =>
+                                            _section = _AdminSection.duplicates,
+                                      ),
+                                      onFilterByReporter: (row) =>
+                                          _openQueueWithFilter(
+                                            AdminReportFilter(
+                                              statuses: const {},
+                                              reporterUid:
+                                                  row.reporterUid.isNotEmpty
+                                                  ? row.reporterUid
+                                                  : null,
+                                              reporterEmail:
+                                                  row.reporterEmail.isNotEmpty
+                                                  ? row.reporterEmail
+                                                  : null,
+                                              reporterDisplayLabel:
+                                                  row.reporterName.isNotEmpty
+                                                  ? row.reporterName
+                                                  : row.reporterEmail,
+                                              sort: AdminReportSort.newest,
+                                            ),
+                                          ),
                                     ),
+                                    _AdminSection.duplicates =>
+                                      AdminDuplicatesView(
+                                        activeRows: activeRows,
+                                        candidates: duplicateCandidates,
+                                        priorities: priorities,
+                                        onLocateOnMap: _focusMapOnReport,
+                                        onOpenInQueue: (row) => setState(() {
+                                          _queueFilter = AdminReportFilter(
+                                            statuses: {row.status},
+                                            sort: AdminReportSort.newest,
+                                          );
+                                          _selectedReportId = row.id;
+                                          _section = _AdminSection.queue;
+                                        }),
+                                      ),
                                     _AdminSection.map => AdminMapView(
-                                      activeRows: activeRows,
+                                      activeRows: reviewRows,
                                       priorities: priorities,
                                       filter: _mapFilter,
                                       onFilterChanged: (next) => setState(() {
@@ -580,6 +735,56 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                         priorities: priorities,
                                         isSuperAdmin: isSuperAdmin,
                                         currentUid: user?.uid ?? '',
+                                        onViewUserReports: ({
+                                          required String uid,
+                                          required String email,
+                                          required String displayName,
+                                          bool onlyPending = false,
+                                        }) => _openQueueWithFilter(
+                                          AdminReportFilter(
+                                            statuses: onlyPending
+                                                ? const {
+                                                    AdminReportStatus.pending,
+                                                  }
+                                                : const {},
+                                            reporterUid: uid.isNotEmpty
+                                                ? uid
+                                                : null,
+                                            reporterEmail: email.isNotEmpty
+                                                ? email
+                                                : null,
+                                            reporterDisplayLabel:
+                                                displayName.isNotEmpty
+                                                ? displayName
+                                                : email,
+                                            sort: onlyPending
+                                                ? AdminReportSort.priority
+                                                : AdminReportSort.newest,
+                                          ),
+                                        ),
+                                        onViewUserOnMap: ({
+                                          required String uid,
+                                          required String email,
+                                          required String displayName,
+                                        }) => setState(() {
+                                          _mapFilter = AdminReportFilter(
+                                            statuses: const {},
+                                            reporterUid: uid.isNotEmpty
+                                                ? uid
+                                                : null,
+                                            reporterEmail: email.isNotEmpty
+                                                ? email
+                                                : null,
+                                            reporterDisplayLabel:
+                                                displayName.isNotEmpty
+                                                ? displayName
+                                                : email,
+                                            sort: AdminReportSort.newest,
+                                          );
+                                          _selectedReportId = null;
+                                          _mapFocusTarget = null;
+                                          _section = _AdminSection.map;
+                                        }),
                                       ),
                                   },
                                 ),
@@ -603,6 +808,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 class _AdminSidebar extends StatelessWidget {
   final _AdminSection section;
   final int pendingCount;
+  final int duplicateCount;
   final int activeCount;
   final int trashedCount;
   final String displayName;
@@ -614,6 +820,7 @@ class _AdminSidebar extends StatelessWidget {
   const _AdminSidebar({
     required this.section,
     required this.pendingCount,
+    required this.duplicateCount,
     required this.activeCount,
     required this.trashedCount,
     required this.displayName,
@@ -705,6 +912,15 @@ class _AdminSidebar extends StatelessWidget {
                   onTap: () => onSelectSection(_AdminSection.queue),
                 ),
                 _SidebarNavTile(
+                  label: 'Duplicates & Combine',
+                  icon: Icons.compare_outlined,
+                  activeIcon: Icons.compare_rounded,
+                  selected: section == _AdminSection.duplicates,
+                  badgeCount: duplicateCount > 0 ? duplicateCount : null,
+                  badgeTone: StatusTone.pending,
+                  onTap: () => onSelectSection(_AdminSection.duplicates),
+                ),
+                _SidebarNavTile(
                   label: 'Admin Map',
                   icon: Icons.map_outlined,
                   activeIcon: Icons.map_rounded,
@@ -731,6 +947,13 @@ class _AdminSidebar extends StatelessWidget {
                 const Padding(
                   padding: EdgeInsets.fromLTRB(12, 0, 12, 6),
                   child: Eyebrow('Governance'),
+                ),
+                _SidebarNavTile(
+                  label: 'Barangay Insights',
+                  icon: Icons.analytics_outlined,
+                  activeIcon: Icons.analytics_rounded,
+                  selected: section == _AdminSection.barangay,
+                  onTap: () => onSelectSection(_AdminSection.barangay),
                 ),
                 _SidebarNavTile(
                   label: 'Users & Settings',
@@ -929,7 +1152,7 @@ class _AdminHeaderBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final size = MediaQuery.sizeOf(context);
-    final isPhoneLandscape = size.width > size.height && size.height < 560;
+    final isPhoneLandscape = AdminLayout.isShortLandscape(size);
     return Material(
       color: WebDesign.surface(isDark),
       child: SafeArea(
@@ -977,20 +1200,6 @@ class _AdminHeaderBar extends StatelessWidget {
                 ),
               ),
           if (isDesktop) ...[
-            InkWell(
-              borderRadius: BorderRadius.circular(WebDesign.radiusPill),
-              onTap: onNavigateSettings,
-              child: Tooltip(
-                message:
-                    'Manage Auto-Accept moderation policy in Users & Settings',
-                child: StatusChip(
-                  tone: isAutoAccept ? StatusTone.pending : StatusTone.approved,
-                  label: isAutoAccept ? 'Auto-Accept ON' : 'Manual Review',
-                  dense: true,
-                ),
-              ),
-            ),
-            const SizedBox(width: WebDesign.space2),
             StatusChip(
               tone: role == 'super_admin'
                   ? StatusTone.info

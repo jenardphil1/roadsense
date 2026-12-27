@@ -1,0 +1,7 @@
+Roboto Regular and Bold
+Copyright 2011 Google Inc. All Rights Reserved.
+Licensed under the Apache License, Version 2.0. See LICENSE.txt.
+
+These copies of the Roboto fonts distributed with the Flutter SDK were
+modified for RoadSense by subsetting to Latin text, punctuation, symbols
+and characters used in the application, and by removing font hinting.

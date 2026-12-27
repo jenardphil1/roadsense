@@ -1,4 +1,4 @@
-"""Freeze Optimized v2 tensor signatures; weights and operators are unchanged.
+"""Freeze DPWH v3 YOLOv8s tensor signatures; weights and operators are unchanged.
 
 Run from the repository root with numpy and flatbuffers installed. Validate
 output parity and device delegate support before shipping a regenerated asset.

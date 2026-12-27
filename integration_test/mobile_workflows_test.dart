@@ -8,6 +8,7 @@ import 'package:flutter_vision/flutter_vision.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:my_flutter_app/firebase_setup.dart';
+import 'package:my_flutter_app/dpwh_standards.dart';
 import 'package:my_flutter_app/main.dart' as app;
 import 'package:my_flutter_app/onboarding_screen.dart';
 
@@ -48,8 +49,8 @@ void main() {
         codec.dispose();
         final vision = FlutterVision();
         await vision.loadYoloModel(
-          labels: 'assets/dpwh_thesis_package6/labels.txt',
-          modelPath: 'assets/dpwh_thesis_package6/best_float32.tflite',
+          labels: DpwhStandards.labelsAsset,
+          modelPath: DpwhStandards.modelAsset,
           modelVersion: 'yolov8',
           quantization: false,
           numThreads: 2,

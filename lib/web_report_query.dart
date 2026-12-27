@@ -4,6 +4,7 @@ import 'package:latlong2/latlong.dart';
 
 import 'barangay_forecast_panel.dart' show barangayKey, santaMariaBarangays;
 import 'dpwh_standards.dart';
+import 'report_status.dart';
 
 String formatBarangayLabel(String raw) {
   final trimmed = raw.trim();
@@ -210,6 +211,7 @@ class WebReportItem {
   final String docId;
   final LatLng location;
   final String imageUrl;
+  final RepairPhotos repairPhotos;
   final DateTime timestamp;
   final String status;
   final String severity;
@@ -233,6 +235,7 @@ class WebReportItem {
     required this.docId,
     required this.location,
     required this.imageUrl,
+    this.repairPhotos = const RepairPhotos(),
     required this.timestamp,
     required this.status,
     required this.severity,
@@ -263,7 +266,9 @@ class WebReportItem {
 
   String get normalizedStatus {
     final s = status.trim().toLowerCase();
-    if (s == 'approved' ||
+    if (s == 'resolved' || s == 'closed') return 'fixed';
+    if (s == 'fixed' ||
+        s == 'approved' ||
         s == 'pending' ||
         s == 'rejected' ||
         s == 'deleted') {

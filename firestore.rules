@@ -36,10 +36,11 @@ service cloud.firestore {
     function supportedReportClass(data) {
       let name = data.get('primaryDefect', 'Pothole');
       let code = data.get('primaryDpwhCode', 'CODE 01');
+      let v7 = data.get('modelId', '') == 'dpwh-v7-yolov8s-832';
       return (name == 'Pothole' && code == 'CODE 01' && data.get('primaryClassId', 0) == 0)
         || (name == 'Alligator crack' && code == 'CODE 02' && data.get('primaryClassId', 1) == 1)
-        || (name == 'Longitudinal crack' && code == 'CODE 12' && data.get('primaryClassId', 3) == 3)
-        || (name == 'Transverse crack' && code == 'CODE 12' && data.get('primaryClassId', 4) == 4);
+        || (name == 'Longitudinal crack' && code == 'CODE 12' && data.get('primaryClassId', 3) == (v7 ? 2 : 3))
+        || (name == 'Transverse crack' && code == 'CODE 12' && data.get('primaryClassId', 4) == (v7 ? 3 : 4));
     }
 
     function validPotholeCreate() {
@@ -48,14 +49,22 @@ service cloud.firestore {
           'potholeCount', 'detections', 'reporterUid', 'reporterEmail',
           'reporterName', 'reporterPhotoUrl', 'timestamp', 'autoApproved',
           'approvedAt', 'primaryDpwhCode', 'primaryDefect', 'responseTime',
-          'correctiveMeasure', 'barangay', 'city', 'province', 'formattedAddress',
-          'primaryClassId', 'modelId', 'note'
+          'correctiveMeasure', 'barangay', 'city', 'province', 'formattedAddress', 'roadName',
+          'primaryClassId', 'modelId', 'note', 'imageDHash', 'gpsAccuracyMeters'
         ])
+        && (!request.resource.data.keys().hasAny(['roadName'])
+          || (request.resource.data.roadName is string && request.resource.data.roadName.size() <= 256))
+        && (!request.resource.data.keys().hasAny(['imageDHash'])
+          || (request.resource.data.imageDHash is string && request.resource.data.imageDHash.size() <= 32))
+        && (!request.resource.data.keys().hasAny(['gpsAccuracyMeters'])
+          || (request.resource.data.gpsAccuracyMeters is number
+            && request.resource.data.gpsAccuracyMeters >= 0
+            && request.resource.data.gpsAccuracyMeters <= 5000))
         && (!request.resource.data.keys().hasAny(['note'])
           || (request.resource.data.note is string && request.resource.data.note.size() <= 1000))
         && request.resource.data.reporterUid == request.auth.uid
         && supportedReportClass(request.resource.data)
-        && request.resource.data.get('modelId', 'dpwh-package6') == 'dpwh-package6'
+        && request.resource.data.get('modelId', 'dpwh-package6') in ['dpwh-package6', 'dpwh-v7-yolov8s-832']
         && request.resource.data.reporterEmail == request.auth.token.email
         && request.resource.data.latitude is number
         && request.resource.data.latitude >= -90

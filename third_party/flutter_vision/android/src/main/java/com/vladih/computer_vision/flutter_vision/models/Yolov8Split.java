@@ -67,8 +67,11 @@ public class Yolov8Split extends Yolov8 {
             int[] shape = interpreter.getInputTensor(0).shape();
             List<float[]> boxes = filter_box(output, iou, confidence, classThreshold, shape[2], shape[1]);
             boxes = restore_size(boxes, shape[2], shape[1], sourceWidth, sourceHeight);
-            Log.i("Yolo", "backbone=" + backboneMs + " ms; head=" + headMs + " ms; postprocess="
-                    + (SystemClock.elapsedRealtime() - start - backboneMs - headMs) + " ms");
+            float[] peak = summarizeMaxScore(output);
+            Log.i("Yolo", String.format(java.util.Locale.US,
+                    "backbone=%d ms; head=%d ms; postprocess=%d ms; maxScore=%.3f (cls=%d); kept=%d",
+                    backboneMs, headMs, (SystemClock.elapsedRealtime() - start - backboneMs - headMs),
+                    peak[0], (int) peak[1], boxes.size()));
             return out(boxes, labels);
         } finally {
             input.clear();

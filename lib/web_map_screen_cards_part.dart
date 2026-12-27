@@ -472,6 +472,7 @@ extension _WebMapScreenCards on MapScreenState {
     int activePotholeCount = 0,
     String? nearestInfo,
     String? nextPotholeEta,
+    bool hideClearStatus = false,
   }) {
     final bool isOnRoute =
         _destination != null && _alternativeRoutes.isNotEmpty;
@@ -514,13 +515,21 @@ extension _WebMapScreenCards on MapScreenState {
         status == NavigationHazardStatus.clearAhead &&
         !_showWarningBanner;
 
+    if (hideClearStatus && isClear && !isUsingSaved && _p2pHazardCount == 0) {
+      return const SizedBox.shrink();
+    }
+
     final Color accentColor = isClear
-        ? const Color(0xFF047857)
+        ? (isDark ? const Color(0xFF34D399) : const Color(0xFF047857))
         : (isUrgent
               ? const Color(0xFFB91C1C)
               : (isWarning
-                    ? const Color(0xFFB45309)
-                    : const Color(0xFF1D4ED8)));
+                    ? (isDark
+                          ? const Color(0xFFFBBF24)
+                          : const Color(0xFFB45309))
+                    : (isDark
+                          ? const Color(0xFF60A5FA)
+                          : const Color(0xFF1D4ED8))));
 
     final Color cardBg = isUrgent
         ? const Color(0xFF991B1B)
@@ -539,7 +548,9 @@ extension _WebMapScreenCards on MapScreenState {
     } else if (status == NavigationHazardStatus.waitingForLocation) {
       countdownValue = 'GPS';
     } else if (distMeters != null) {
-      countdownValue = RoutePotholeAdvisor.formatDistanceAhead(distMeters);
+      countdownValue = RoutePotholeAdvisor.formatDistanceAhead(
+        distMeters,
+      ).replaceFirst(' ahead', '');
     } else if (nearestInfo != null &&
         nearestInfo.isNotEmpty &&
         nearestInfo != 'Clear ahead') {
@@ -556,9 +567,7 @@ extension _WebMapScreenCards on MapScreenState {
     } else if (isLowAccuracy && !isHazardAhead) {
       headline = 'Location accuracy is low.';
     } else if (isHazardAhead) {
-      headline = distMeters != null
-          ? 'Pothole ahead · ${RoutePotholeAdvisor.formatDistanceAhead(distMeters)}'
-          : 'Pothole ahead';
+      headline = 'Pothole ahead';
     } else if (isUsingSaved) {
       headline = 'Using saved pothole data.';
     } else {
@@ -575,6 +584,9 @@ extension _WebMapScreenCards on MapScreenState {
         metaParts.add(
           '$remainingCount reported pothole${remainingCount == 1 ? '' : 's'} remaining on your route (total $totalCount)',
         );
+        if (activeSummary != null && activeSummary.totalOtherDefectsCount > 0) {
+          metaParts.add('+ ${activeSummary.otherDefectsSummary}');
+        }
       } else if (upcoming != null && upcoming.barangay.isNotEmpty) {
         metaParts.add(upcoming.barangay);
       }
@@ -640,7 +652,7 @@ extension _WebMapScreenCards on MapScreenState {
                 decoration: BoxDecoration(
                   color: isUrgent
                       ? Colors.white.withValues(alpha: 0.18)
-                      : accentColor.withValues(alpha: 0.14),
+                      : accentColor.withValues(alpha: isDark ? 0.20 : 0.14),
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Text(
@@ -2301,65 +2313,123 @@ extension _WebMapScreenCards on MapScreenState {
     );
   }
 
-  Widget _buildP2pHazardStatusBadge(Color originGreen) {
-    if (_p2pHazardCount == 0) {
-      final int otherDefectsCount =
-          _currentActiveRouteSummary?.totalOtherDefectsCount ?? 0;
-      if (otherDefectsCount > 0) {
-        return Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(
-              Icons.info_outline_rounded,
-              size: 11,
-              color: Color(0xFFF59E0B),
-            ),
-            const SizedBox(width: 3),
-            Text(
-              '0 Potholes · $otherDefectsCount Defect${otherDefectsCount == 1 ? '' : 's'}',
-              style: const TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
-                color: Color(0xFFF59E0B),
-              ),
-            ),
-          ],
-        );
-      }
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.shield_rounded, size: 11, color: originGreen),
-          const SizedBox(width: 3),
-          Text(
-            'All Clear',
-            style: TextStyle(
-              fontSize: 10,
-              fontWeight: FontWeight.w600,
-              color: originGreen,
-            ),
-          ),
-        ],
-      );
+  int? get _p2pRoadDefectCount {
+    final summary = _currentActiveRouteSummary;
+    if (_isRouting ||
+        _isDraggingEndpoint ||
+        _routeErrorMessage != null ||
+        summary == null) {
+      return null;
     }
+    return summary.distinctPotholeCount + summary.totalOtherDefectsCount;
+  }
+
+  String _p2pRoadDefectLabel(int? count) => switch (count) {
+    null => _isRouting || _isDraggingEndpoint
+        ? 'Checking for defects…'
+        : 'Defect count unavailable',
+    0 => 'No reported defects',
+    1 => '1 road defect',
+    _ => '$count road defects',
+  };
+
+  Widget _buildP2pHazardStatusBadge(bool isDark) {
+    final count = _p2pRoadDefectCount;
+    final (icon, color) = switch (count) {
+      null => (Icons.info_outline_rounded, AppDesign.textSecondary(isDark)),
+      0 => (
+        Icons.shield_rounded,
+        isDark ? AppDesign.success : const Color(0xFF047857),
+      ),
+      _ => (
+        Icons.warning_amber_rounded,
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFF92400E),
+      ),
+    };
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        const Icon(
-          Icons.warning_amber_rounded,
-          size: 11,
-          color: Color(0xFFFBBF24),
-        ),
+        Icon(icon, size: 11, color: color),
         const SizedBox(width: 3),
         Text(
-          '$_p2pHazardCount Pothole${_p2pHazardCount == 1 ? '' : 's'}',
-          style: const TextStyle(
+          _p2pRoadDefectLabel(count),
+          style: TextStyle(
             fontSize: 10,
             fontWeight: FontWeight.w600,
-            color: Color(0xFFFBBF24),
+            color: color,
           ),
         ),
       ],
+    );
+  }
+
+  void _dismissPointToPointPreview() {
+    _applyMapState(() {
+      _isP2pPillVisible = false;
+      _p2pPoint = null;
+      _tappedPoint = null;
+      if (!_isRoutePlanningMode) {
+        _stopRouteSimulation();
+        _resetRoutePlannerState();
+      }
+    });
+  }
+
+  Widget _buildPhoneRoutePreview(bool isDark) {
+    final theme = Theme.of(context);
+    final distance = _p2pDistanceKm < 1
+        ? '${(_p2pDistanceKm * 1000).round()} m'
+        : '${_p2pDistanceKm.toStringAsFixed(1)} km';
+    final defectLabel = _p2pRoadDefectLabel(_p2pRoadDefectCount);
+    return Material(
+      color: WebDesign.surface(isDark),
+      elevation: 2,
+      borderRadius: BorderRadius.circular(WebDesign.radiusMd),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 8, 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _p2pName.isEmpty ? 'Destination' : _p2pName,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleSmall,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Close route preview',
+                  onPressed: _dismissPointToPointPreview,
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '$distance \u00b7 ~$_p2pMinutes min\n$defectLabel',
+                  style: theme.textTheme.bodySmall,
+                ),
+                FilledButton.icon(
+                  onPressed: _routeToP2pPoint,
+                  icon: const Icon(Icons.directions_rounded, size: 18),
+                  label: const Text('Directions'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(0, WebDesign.touchTarget),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2627,7 +2697,7 @@ extension _WebMapScreenCards on MapScreenState {
                         ),
                         const SizedBox(height: 3),
                         // Hazard Status Badge
-                        _buildP2pHazardStatusBadge(originGreen),
+                        _buildP2pHazardStatusBadge(isDark),
                       ],
                     ),
 
@@ -2699,17 +2769,7 @@ extension _WebMapScreenCards on MapScreenState {
                         color: textSecondary,
                       ),
                       tooltip: 'Close',
-                      onPressed: () {
-                        _applyMapState(() {
-                          _isP2pPillVisible = false;
-                          _p2pPoint = null;
-                          _tappedPoint = null;
-                          if (!_isRoutePlanningMode) {
-                            _stopRouteSimulation();
-                            _resetRoutePlannerState();
-                          }
-                        });
-                      },
+                      onPressed: _dismissPointToPointPreview,
                     ),
                   ],
                 ),
@@ -2994,10 +3054,7 @@ extension _WebMapScreenCards on MapScreenState {
               decoration: BoxDecoration(
                 color: WebDesign.surface(isDark),
                 borderRadius: BorderRadius.circular(25),
-                border: Border.all(
-                  color: WebDesign.border(isDark),
-                  width: 1.2,
-                ),
+                border: Border.all(color: WebDesign.border(isDark), width: 1.2),
                 boxShadow: const [
                   BoxShadow(
                     color: Colors.black26,
@@ -3102,10 +3159,7 @@ extension _WebMapScreenCards on MapScreenState {
               decoration: BoxDecoration(
                 color: WebDesign.surface(isDark),
                 borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: WebDesign.border(isDark),
-                  width: 1.2,
-                ),
+                border: Border.all(color: WebDesign.border(isDark), width: 1.2),
                 boxShadow: const [
                   BoxShadow(
                     color: Colors.black38,
@@ -3401,20 +3455,13 @@ extension _WebMapScreenCards on MapScreenState {
   }
 
   Widget _buildSelectedPotholeCard(PotholeMarker pothole, bool isDark) {
-    final isApproved = pothole.status == 'approved';
-    final isRejected = pothole.status == 'rejected';
-    final Color statusColor = isApproved
-        ? const Color(0xFF10B981)
-        : (isRejected ? const Color(0xFFEF4444) : const Color(0xFFF59E0B));
-    final IconData statusIcon = isApproved
-        ? Icons.verified_rounded
-        : (isRejected ? Icons.cancel_rounded : Icons.schedule_rounded);
-    final String statusText = isApproved
-        ? 'VERIFIED LIVE'
-        : (isRejected ? 'REJECTED' : 'PENDING REVIEW');
+    final isFixed = pothole.isResolved || pothole.status == 'fixed';
+    final (statusColor, statusIcon, statusText) = pothole._displayStatus;
 
     final Color severityColor = const Color(0xFF0284C7);
-    final IconData severityIcon = Icons.warning_rounded;
+    final IconData severityIcon = isFixed
+        ? Icons.check_rounded
+        : Icons.warning_rounded;
 
     final String docIdStr = pothole.docId != null && pothole.docId!.isNotEmpty
         ? (pothole.docId!.length > 8
@@ -3500,10 +3547,13 @@ extension _WebMapScreenCards on MapScreenState {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Row(
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 2,
+                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(
-                                  'Road Surface Hazard',
+                                  isFixed ? 'Repair record' : 'Road hazard',
                                   style: TextStyle(
                                     color: isDark
                                         ? Colors.white
@@ -3513,7 +3563,6 @@ extension _WebMapScreenCards on MapScreenState {
                                     letterSpacing: -0.2,
                                   ),
                                 ),
-                                const SizedBox(width: 8),
                                 Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 6,
@@ -3546,7 +3595,9 @@ extension _WebMapScreenCards on MapScreenState {
                             ),
                             const SizedBox(height: 1),
                             Text(
-                              'Surveyed road telemetry & optical hazard alert',
+                              isFixed
+                                  ? 'Marked as fixed'
+                                  : 'Reported road damage',
                               style: TextStyle(
                                 color: isDark
                                     ? const Color(0xFF94A3B8)
@@ -3663,7 +3714,7 @@ extension _WebMapScreenCards on MapScreenState {
                                     ),
                                   ),
                                   child: Text(
-                                    pothole.correctiveMeasure,
+                                    pothole.responseTime,
                                     style: const TextStyle(
                                       fontSize: 10,
                                       fontWeight: FontWeight.w800,
@@ -3811,7 +3862,9 @@ extension _WebMapScreenCards on MapScreenState {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              'Recommended Action: ${pothole.correctiveMeasure}',
+                              isFixed
+                                  ? 'Repair completed'
+                                  : 'Recommended action: ${pothole.correctiveMeasure}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -3851,9 +3904,7 @@ extension _WebMapScreenCards on MapScreenState {
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(10),
                         ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
                       ),
                       icon: const Icon(
                         Icons.assignment_rounded,
@@ -4022,11 +4073,13 @@ extension _WebMapScreenCards on MapScreenState {
   }
 
   /// Clean vertical map control dock with 44px accessible hit targets.
-  Widget _buildGisControlDock(bool isDark) {
+  Widget _buildGisControlDock(bool isDark, {bool compact = false}) {
     final Color dockBg = WebDesign.surface(isDark);
     final Color dockBorder = WebDesign.border(isDark);
     final Color iconSecondary = WebDesign.textSecondary(isDark);
     final Color accentColor = WebDesign.brandOnSurface(isDark);
+
+    final moreControls = <PopupMenuEntry<VoidCallback>>[];
 
     Widget dockItem({
       required Widget icon,
@@ -4034,7 +4087,22 @@ extension _WebMapScreenCards on MapScreenState {
       required String tooltip,
       bool isActive = false,
       Color? activeColor,
+      bool secondary = false,
     }) {
+      if (compact && secondary) {
+        moreControls.add(
+          PopupMenuItem<VoidCallback>(
+            value: onTap,
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: icon,
+              title: Text(tooltip),
+            ),
+          ),
+        );
+        return const SizedBox.shrink();
+      }
       return Semantics(
         button: true,
         label: tooltip,
@@ -4073,7 +4141,7 @@ extension _WebMapScreenCards on MapScreenState {
     );
 
     return Container(
-      width: 48,
+      width: compact ? null : 48,
       decoration: BoxDecoration(
         color: dockBg,
         borderRadius: BorderRadius.circular(WebDesign.radiusMd),
@@ -4081,59 +4149,14 @@ extension _WebMapScreenCards on MapScreenState {
         boxShadow: WebDesign.shadowSm(isDark),
       ),
       padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Column(
+      child: Flex(
+        direction: compact ? Axis.horizontal : Axis.vertical,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (_shouldUseWebVectorMap) ...[
-            ValueListenableBuilder<({double bearing, double pitch})>(
-              valueListenable: _mlCameraTelemetry,
-              builder: (context, cam, _) {
-                final b = ((cam.bearing % 360) + 360) % 360;
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Text(
-                    '${b.round()}°·${cam.pitch.round()}°',
-                    style: WebDesign.tabular(
-                      TextStyle(
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w700,
-                        color: iconSecondary,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-            dockItem(
-              icon: Icon(
-                AppSettings.instance.map3dTiltEnabledNotifier.value
-                    ? Icons.view_in_ar_rounded
-                    : Icons.map_outlined,
-                color: AppSettings.instance.map3dTiltEnabledNotifier.value
-                    ? accentColor
-                    : iconSecondary,
-                size: 19,
-              ),
-              tooltip: AppSettings.instance.map3dTiltEnabledNotifier.value
-                  ? 'Switch to 2D Top-Down'
-                  : 'Switch to 3D Tilt (50°)',
-              isActive: AppSettings.instance.map3dTiltEnabledNotifier.value,
-              onTap: _toggleWeb3dPitch,
-            ),
-            dockDivider(),
-          ],
           dockItem(
             icon: Icon(Icons.add_rounded, color: iconSecondary, size: 20),
             tooltip: 'Zoom in',
             onTap: () {
-              if (_shouldUseWebVectorMap && _mlController != null) {
-                final cam = _mlController!.getCamera();
-                _animatedMapMove(
-                  LatLng(cam.center.lat, cam.center.lon),
-                  (cam.zoom + 1.0).clamp(3.0, 19.0),
-                );
-                return;
-              }
               try {
                 final c = _mapController.camera;
                 _animatedMapMove(c.center, (c.zoom + 1.0).clamp(3.0, 19.0));
@@ -4144,21 +4167,13 @@ extension _WebMapScreenCards on MapScreenState {
             icon: Icon(Icons.remove_rounded, color: iconSecondary, size: 20),
             tooltip: 'Zoom out',
             onTap: () {
-              if (_shouldUseWebVectorMap && _mlController != null) {
-                final cam = _mlController!.getCamera();
-                _animatedMapMove(
-                  LatLng(cam.center.lat, cam.center.lon),
-                  (cam.zoom - 1.0).clamp(3.0, 19.0),
-                );
-                return;
-              }
               try {
                 final c = _mapController.camera;
                 _animatedMapMove(c.center, (c.zoom - 1.0).clamp(3.0, 19.0));
               } catch (_) {}
             },
           ),
-          dockDivider(),
+          if (!compact) dockDivider(),
           dockItem(
             icon: Icon(
               Icons.my_location_rounded,
@@ -4185,6 +4200,7 @@ extension _WebMapScreenCards on MapScreenState {
               size: 20,
             ),
             tooltip: 'Heatmap',
+            secondary: true,
             isActive: _showHeatmap,
             activeColor: WebDesign.statusStyle(StatusTone.pending, isDark).fg,
             onTap: () => _applyMapState(() => _showHeatmap = !_showHeatmap),
@@ -4196,10 +4212,28 @@ extension _WebMapScreenCards on MapScreenState {
               size: 20,
             ),
             tooltip: 'Map key',
+            secondary: true,
             isActive: _isLegendOpen,
-            onTap: () => _applyMapState(() => _isLegendOpen = !_isLegendOpen),
+            onTap: () {
+              if (!compact) {
+                _applyMapState(() => _isLegendOpen = !_isLegendOpen);
+                return;
+              }
+              showModalBottomSheet<void>(
+                context: context,
+                useSafeArea: true,
+                builder: (sheetContext) => SafeArea(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(WebDesign.space4),
+                    child: WebMapLegendCard(
+                      onClose: () => Navigator.of(sheetContext).pop(),
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
-          dockDivider(),
+          if (!compact) dockDivider(),
           dockItem(
             icon: Icon(
               Icons.directions_rounded,
@@ -4207,6 +4241,7 @@ extension _WebMapScreenCards on MapScreenState {
               size: 20,
             ),
             tooltip: 'Directions / Plan Route',
+            secondary: true,
             isActive: _isRoutePlanningMode,
             onTap: () {
               _applyMapState(() {
@@ -4227,7 +4262,7 @@ extension _WebMapScreenCards on MapScreenState {
               }
             },
           ),
-          dockDivider(),
+          if (!compact) dockDivider(),
           dockItem(
             icon: Transform.rotate(
               angle: -(_safeMapRotation * math.pi / 180.0),
@@ -4245,6 +4280,7 @@ extension _WebMapScreenCards on MapScreenState {
                 size: 20,
               ),
             ),
+            secondary: true,
             tooltip: _safeMapRotation.abs() > 0.5
                 ? 'Reset to North (0°)'
                 : 'Toggle Compass / Navigation Mode',
@@ -4256,6 +4292,24 @@ extension _WebMapScreenCards on MapScreenState {
               }
             },
           ),
+          if (compact)
+            PopupMenuButton<VoidCallback>(
+              tooltip: 'More map controls',
+              onSelected: (action) => action(),
+              itemBuilder: (_) => [
+                if (_alternativeRoutes.length > 1)
+                  PopupMenuItem<VoidCallback>(
+                    value: _cycleRoutes,
+                    child: const Text('Switch route'),
+                  ),
+                if (AppSettings.instance.devMockModeEnabled)
+                  PopupMenuItem<VoidCallback>(
+                    value: _startMarkerPlacement,
+                    child: const Text('Custom markers (local)'),
+                  ),
+                ...moreControls,
+              ],
+            ),
         ],
       ),
     );

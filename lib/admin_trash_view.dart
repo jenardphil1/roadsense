@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'admin_report_inspector.dart';
 import 'admin_report_query.dart';
 import 'admin_shared_widgets.dart';
 import 'cloud_service.dart';
@@ -39,7 +40,7 @@ class _AdminTrashViewState extends State<AdminTrashView> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           WebDesign.snack(
-            'Restored #${r.shortId} back to "${r.previousStatus}".',
+            'Restored #${r.shortId} to ${AdminReportStatus.fromRaw(r.previousStatus).label}.',
             isDark: isDark,
             tone: StatusTone.approved,
           ),
@@ -123,7 +124,9 @@ class _AdminTrashViewState extends State<AdminTrashView> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: WebDesign.surface(isDark),
-        title: Text('Empty Trash (${targets.length} reports)?'),
+        title: Text(
+          _query.trim().isEmpty ? 'Empty Trash?' : 'Delete matching reports?',
+        ),
         content: Text(
           'This will permanently erase ${targets.length} archived report document(s) from Firestore. This action cannot be reversed.',
         ),
@@ -176,226 +179,293 @@ class _AdminTrashViewState extends State<AdminTrashView> {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final theme = Theme.of(context);
-    final q = _query.trim().toLowerCase();
-    final visible = widget.trashedRows.where((r) {
-      if (q.isEmpty) return true;
-      final hay =
-          '${r.id} ${r.shortId} ${r.displayLocation} ${r.reporterName} ${r.reporterEmail}'
-              .toLowerCase();
-      return hay.contains(q);
-    }).toList();
+    final isDark = theme.brightness == Brightness.dark;
+    final terms = _query
+        .trim()
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((term) => term.isNotEmpty);
+    final hasSearch = terms.isNotEmpty;
+    final visible =
+        widget.trashedRows.where((report) {
+          if (!hasSearch) return true;
+          final searchable = [
+            '#${report.id}',
+            '#${report.shortId}',
+            report.displayLocation,
+            report.formattedAddress,
+            report.address,
+            report.allDefectLabels.join(' '),
+            report.dpwhCode,
+            report.reporterName,
+            report.reporterEmail,
+            report.deletedBy,
+            AdminReportStatus.fromRaw(report.previousStatus).label,
+          ].join(' ').toLowerCase();
+          return terms.every(searchable.contains);
+        }).toList()..sort((a, b) {
+          final deletedOrder = (b.deletedAt?.millisecondsSinceEpoch ?? -1)
+              .compareTo(a.deletedAt?.millisecondsSinceEpoch ?? -1);
+          if (deletedOrder != 0) return deletedOrder;
+          final submittedOrder = (b.timestamp?.millisecondsSinceEpoch ?? -1)
+              .compareTo(a.timestamp?.millisecondsSinceEpoch ?? -1);
+          return submittedOrder != 0 ? submittedOrder : a.id.compareTo(b.id);
+        });
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
-        final insets = WebDesign.pageInsets(width);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              padding: EdgeInsets.symmetric(
-                horizontal: insets.left,
-                vertical: WebDesign.space4,
-              ),
-              decoration: BoxDecoration(
-                color: WebDesign.surface(isDark),
-                border: Border(
-                  bottom: BorderSide(color: WebDesign.border(isDark)),
+        final insets = AdminLayout.pagePadding(width);
+        return CustomScrollView(
+          slivers: [
+            SliverToBoxAdapter(
+              child: Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: insets.left,
+                  vertical: WebDesign.space4,
+                ),
+                decoration: BoxDecoration(
+                  color: WebDesign.surface(isDark),
+                  border: Border(
+                    bottom: BorderSide(color: WebDesign.border(isDark)),
+                  ),
+                ),
+                child: Wrap(
+                  spacing: WebDesign.space4,
+                  runSpacing: WebDesign.space3,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: (width - insets.horizontal).clamp(0.0, 520.0),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          TextField(
+                            controller: _searchCtrl,
+                            onChanged: (v) => setState(() => _query = v),
+                            decoration: InputDecoration(
+                              isDense: true,
+                              labelText: 'Search trash',
+                              hintText: 'Report ID, defect, location or person',
+                              prefixIcon: const Icon(Icons.search_rounded),
+                              suffixIcon: !hasSearch
+                                  ? null
+                                  : IconButton(
+                                      tooltip: 'Clear search',
+                                      icon: const Icon(Icons.close_rounded),
+                                      onPressed: () {
+                                        _searchCtrl.clear();
+                                        setState(() => _query = '');
+                                      },
+                                    ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            '${visible.length} of ${widget.trashedRows.length} trashed reports',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: WebDesign.danger(isDark),
+                        side: BorderSide(color: WebDesign.danger(isDark)),
+                      ),
+                      onPressed: _busy || visible.isEmpty
+                          ? null
+                          : () => _emptyTrash(visible),
+                      icon: const Icon(Icons.delete_sweep_outlined, size: 16),
+                      label: Text(
+                        hasSearch
+                            ? 'Delete matches (${visible.length})'
+                            : 'Empty Trash (${visible.length})',
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              child: Wrap(
-                spacing: WebDesign.space4,
-                runSpacing: WebDesign.space3,
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  SizedBox(
-                    width: (width - insets.horizontal).clamp(0.0, 520.0),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        TextField(
-                          controller: _searchCtrl,
-                          onChanged: (v) => setState(() => _query = v),
-                          decoration: InputDecoration(
-                            isDense: true,
-                            hintText:
-                                'Search by report ID, location or reporter',
-                            prefixIcon: const Icon(
-                              Icons.search_rounded,
-                              size: 18,
-                            ),
-                            suffixIcon: _query.isNotEmpty
-                                ? IconButton(
-                                    tooltip: 'Clear search',
-                                    icon: const Icon(
-                                      Icons.close_rounded,
-                                      size: 16,
-                                    ),
-                                    onPressed: () {
-                                      _searchCtrl.clear();
-                                      setState(() => _query = '');
-                                    },
-                                  )
-                                : null,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          '${visible.length} of ${widget.trashedRows.length} archived reports',
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      ],
-                    ),
-                  ),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: WebDesign.danger(isDark),
-                      side: BorderSide(color: WebDesign.danger(isDark)),
-                    ),
-                    onPressed: (_busy || visible.isEmpty)
-                        ? null
-                        : () => _emptyTrash(visible),
-                    icon: const Icon(Icons.delete_sweep_outlined, size: 16),
-                    label: Text('Empty Trash (${visible.length})'),
-                  ),
-                ],
-              ),
             ),
-            Expanded(
-              child: visible.isEmpty
-                  ? SingleChildScrollView(
-                      padding: insets,
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: EmptyState(
-                          icon: Icons.delete_outline_rounded,
-                          title: _query.isNotEmpty
-                              ? 'No matching trashed reports'
-                              : 'Trash is empty',
-                          message: _query.isNotEmpty
-                              ? 'Try clearing your search filter.'
-                              : 'Soft-deleted reports are archived here and excluded from Overview KPIs and public maps.',
-                        ),
+            SliverPadding(
+              padding: insets,
+              sliver: visible.isEmpty
+                  ? SliverToBoxAdapter(
+                      child: EmptyState(
+                        icon: Icons.delete_outline_rounded,
+                        title: hasSearch
+                            ? 'No matching trashed reports'
+                            : 'Trash is empty',
+                        message: hasSearch
+                            ? 'Try a different search or clear the filter.'
+                            : 'Reports you move to Trash appear here.',
                       ),
                     )
-                  : ListView.separated(
-                      padding: insets,
+                  : SliverList.separated(
                       itemCount: visible.length,
                       separatorBuilder: (_, _) =>
                           const SizedBox(height: WebDesign.space3),
-                      itemBuilder: (context, i) {
-                        final r = visible[i];
-                        return WebCard(
-                          padding: const EdgeInsets.all(WebDesign.space4),
-                          child: LayoutBuilder(
-                            builder: (context, cardConstraints) {
-                              final details = Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Wrap(
-                                    spacing: 8,
-                                    runSpacing: 6,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    children: [
-                                      Text(
-                                        '#${r.shortId}',
-                                        style: WebDesign.tabular(
-                                          theme.textTheme.titleSmall ??
-                                              const TextStyle(),
-                                        ),
-                                      ),
-                                      AdminDefectPill(row: r, compact: true),
-                                      StatusChip(
-                                        tone: StatusTone.neutral,
-                                        label: 'Prior: ${r.previousStatus}',
-                                        dense: true,
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    r.displayLocation,
-                                    style: theme.textTheme.bodyMedium?.copyWith(
-                                      color: WebDesign.textPrimary(isDark),
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    'Archived ${formatAdminRelativeTime(r.deletedAt)}${r.deletedBy.isNotEmpty ? ' by ${r.deletedBy}' : ''}',
-                                    style: theme.textTheme.bodySmall,
-                                  ),
-                                ],
-                              );
-                              final actions = Wrap(
-                                spacing: WebDesign.space2,
-                                runSpacing: WebDesign.space2,
-                                children: [
-                                  ElevatedButton.icon(
-                                    style: ElevatedButton.styleFrom(
-                                      backgroundColor: WebDesign.approveAction,
-                                      foregroundColor: Colors.white,
-                                    ),
-                                    onPressed: _busy ? null : () => _restore(r),
-                                    icon: const Icon(
-                                      Icons.restore_from_trash_rounded,
-                                      size: 16,
-                                    ),
-                                    label: const Text('Restore'),
-                                  ),
-                                  OutlinedButton.icon(
-                                    style: OutlinedButton.styleFrom(
-                                      foregroundColor: WebDesign.danger(isDark),
-                                      side: BorderSide(
-                                        color: WebDesign.danger(isDark),
-                                      ),
-                                    ),
-                                    onPressed: _busy
-                                        ? null
-                                        : () => _deleteForever(r),
-                                    icon: const Icon(
-                                      Icons.delete_forever_outlined,
-                                      size: 16,
-                                    ),
-                                    label: const Text('Delete forever'),
-                                  ),
-                                ],
-                              );
-                              final textScale = MediaQuery.textScalerOf(
-                                context,
-                              ).scale(1);
-                              if (cardConstraints.maxWidth < 800 * textScale) {
-                                return Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    details,
-                                    const SizedBox(height: WebDesign.space3),
-                                    actions,
-                                  ],
-                                );
-                              }
-                              return Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Expanded(child: details),
-                                  const SizedBox(width: WebDesign.space4),
-                                  actions,
-                                ],
-                              );
-                            },
-                          ),
-                        );
-                      },
+                      itemBuilder: (context, index) =>
+                          _buildReportCard(visible[index], theme),
                     ),
             ),
           ],
         );
       },
+    );
+  }
+
+  Widget _buildReportCard(AdminReportRow report, ThemeData theme) {
+    final isDark = theme.brightness == Brightness.dark;
+    final priorStatus = AdminReportStatus.fromRaw(report.previousStatus);
+    final reporter = report.reporterName.isNotEmpty
+        ? report.reporterName
+        : report.reporterEmail;
+    final archiveDate = report.deletedAt == null
+        ? 'Date unavailable'
+        : formatAdminAbsoluteTimestamp(report.deletedAt!.toLocal());
+    final photoCount = report.totalPhotoCount;
+    final details = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              '#${report.shortId}',
+              style: WebDesign.tabular(
+                theme.textTheme.titleSmall ?? const TextStyle(),
+              ),
+            ),
+            AdminDefectPill(row: report, compact: true),
+            StatusChip(
+              tone: StatusTone.neutral,
+              label: 'Restore to ${priorStatus.label}',
+              dense: true,
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Text(
+          report.displayLocation,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        if (report.formattedAddress.isNotEmpty &&
+            report.formattedAddress != report.displayLocation)
+          Text(report.formattedAddress, style: theme.textTheme.bodySmall),
+        const SizedBox(height: 4),
+        Text(
+          'Moved to Trash · $archiveDate'
+          '${report.deletedBy.isEmpty ? '' : ' · ${report.deletedBy}'}',
+          style: theme.textTheme.bodySmall,
+        ),
+        Text(
+          [
+            if (reporter.isNotEmpty) 'Reported by $reporter',
+            if (report.timestamp != null)
+              formatAdminAbsoluteTimestamp(report.timestamp!.toLocal()),
+            if (photoCount > 0)
+              '$photoCount photo${photoCount == 1 ? '' : 's'}',
+          ].join(' · '),
+          style: theme.textTheme.bodySmall,
+        ),
+      ],
+    );
+    final actions = Wrap(
+      spacing: WebDesign.space2,
+      runSpacing: WebDesign.space2,
+      children: [
+        OutlinedButton.icon(
+          onPressed: () => showAdminReportInspectorModal(
+            context,
+            row: report,
+            priority: null,
+          ),
+          icon: const Icon(Icons.visibility_outlined, size: 16),
+          label: const Text('View details'),
+        ),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: WebDesign.approveAction,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: _busy ? null : () => _restore(report),
+          icon: const Icon(Icons.restore_from_trash_rounded, size: 16),
+          label: const Text('Restore'),
+        ),
+        TextButton.icon(
+          style: TextButton.styleFrom(
+            foregroundColor: WebDesign.danger(isDark),
+          ),
+          onPressed: _busy ? null : () => _deleteForever(report),
+          icon: const Icon(Icons.delete_forever_outlined, size: 16),
+          label: const Text('Delete forever'),
+        ),
+      ],
+    );
+
+    final summary = !report.hasPhoto
+        ? details
+        : Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(WebDesign.radiusMd),
+                child: SizedBox.square(
+                  dimension: 72,
+                  child: ColoredBox(
+                    color: WebDesign.sunken(isDark),
+                    child: Image.network(
+                      report.imageUrl,
+                      fit: BoxFit.cover,
+                      semanticLabel:
+                          'Evidence photo for report #${report.shortId}',
+                      webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
+                      errorBuilder: (_, _, _) => const Tooltip(
+                        message: 'Photo could not load',
+                        child: Icon(Icons.broken_image_outlined),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: WebDesign.space3),
+              Expanded(child: details),
+            ],
+          );
+
+    return WebCard(
+      key: ValueKey(report.id),
+      padding: const EdgeInsets.all(WebDesign.space4),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final textScale = MediaQuery.textScalerOf(context).scale(1);
+          if (constraints.maxWidth < 920 * textScale) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                summary,
+                const SizedBox(height: WebDesign.space3),
+                actions,
+              ],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: summary),
+              const SizedBox(width: WebDesign.space4),
+              actions,
+            ],
+          );
+        },
+      ),
     );
   }
 }

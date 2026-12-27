@@ -1,0 +1,2 @@
+Model: yolov8s @ 640x640
+Tesla T4 GPU avg latency (100 iters): 17.15 ms (58.3 FPS)

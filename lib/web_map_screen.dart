@@ -1,3 +1,9 @@
+import 'gps_tracker_smoother.dart';
+import 'gps_accuracy.dart';
+import 'gps_indicator.dart';
+import 'report_status.dart';
+import 'repair_photos.dart';
+import 'report_repair_button.dart';
 import 'dart:math' as math;
 import 'dart:math' show cos, sin, sqrt, atan2;
 import 'dart:ui' as ui show ImageFilter;
@@ -10,8 +16,10 @@ import 'package:flutter/gestures.dart'
         GestureDisposition,
         GestureRecognizer;
 import 'package:flutter/services.dart';
-import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, visibleForTesting;
 import 'app_settings.dart';
+import 'data_saver.dart';
 import 'app_design.dart';
 import 'web_components.dart';
 import 'web_design.dart';
@@ -22,9 +30,7 @@ import 'road_hazard_marker.dart';
 import 'developer_markers.dart';
 
 import 'package:flutter_map/flutter_map.dart';
-import 'package:maplibre/maplibre.dart' as ml;
 import 'package:latlong2/latlong.dart' hide Path;
-import 'maplibre_style.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
@@ -173,6 +179,7 @@ class PotholeMarker {
   final String? docId;
   final LatLng location;
   final String imagePath;
+  final RepairPhotos repairPhotos;
   final DateTime timestamp;
   final String status; // 'pending', 'approved', 'rejected'
   final String overallSeverity; // 'low', 'medium', 'high'
@@ -204,6 +211,7 @@ class PotholeMarker {
     this.docId,
     required this.location,
     required this.imagePath,
+    this.repairPhotos = const RepairPhotos(),
     required this.timestamp,
     this.status = 'approved',
     this.overallSeverity = 'medium',
@@ -212,9 +220,8 @@ class PotholeMarker {
     this.reporterUid,
     this.primaryDpwhCode = 'CODE 01',
     this.primaryDefect = 'Pothole',
-    this.responseTime = 'High Priority',
-    this.correctiveMeasure =
-        'Bituminous premix (hot) or penetration patching; add base material if needed.',
+    String? responseTime,
+    String? correctiveMeasure,
     this.barangay = '',
     this.city = '',
     this.province = '',
@@ -230,7 +237,29 @@ class PotholeMarker {
     this.roadName,
     this.roadBearingDeg,
     this.roadMatched = false,
-  });
+  }) : responseTime =
+           responseTime ??
+           DpwhStandards.classifyByCode(primaryDpwhCode).responseTime,
+       correctiveMeasure =
+           correctiveMeasure ??
+           (DpwhStandards.tryClassify(primaryDefect) ??
+                   DpwhStandards.classifyByCode(primaryDpwhCode))
+               .correctiveMeasure;
+
+  (Color, IconData, String) get _displayStatus {
+    if (isResolved || status == 'fixed') {
+      return (const Color(0xFF059669), Icons.check_circle_rounded, 'FIXED');
+    }
+    return switch (status) {
+      'approved' => (
+        const Color(0xFF10B981),
+        Icons.verified_rounded,
+        'VERIFIED',
+      ),
+      'rejected' => (const Color(0xFFEF4444), Icons.cancel_rounded, 'REJECTED'),
+      _ => (const Color(0xFFF59E0B), Icons.schedule_rounded, 'PENDING REVIEW'),
+    };
+  }
 
   WebReportItem toReportItem() {
     final resolvedId = (docId != null && docId!.isNotEmpty)
@@ -240,6 +269,7 @@ class PotholeMarker {
       docId: resolvedId,
       location: location,
       imageUrl: imagePath,
+      repairPhotos: repairPhotos,
       timestamp: timestamp,
       status: status,
       severity: overallSeverity,
@@ -313,6 +343,8 @@ class SpiderLinesPainter extends CustomPainter {
 
 class MapScreen extends StatefulWidget {
   final List<PotholeMarker> detectedPotholes;
+  final List<PotholeMarker> fixedReports;
+  final ValueChanged<bool>? onShowFixedReports;
   final Future<void> Function(PotholeMarker pothole)? onDeleteDetectedPothole;
   final Future<void> Function(LatLng location)? onAddDetectedPothole;
   final VoidCallback? onOpenProfile;
@@ -333,6 +365,8 @@ class MapScreen extends StatefulWidget {
   const MapScreen({
     super.key,
     required this.detectedPotholes,
+    this.fixedReports = const [],
+    this.onShowFixedReports,
     this.onDeleteDetectedPothole,
     this.onAddDetectedPothole,
     this.onOpenProfile,
@@ -363,246 +397,6 @@ class MapScreenState extends State<MapScreen>
   bool get wantKeepAlive => true;
 
   final MapController _mapController = MapController();
-  ml.MapController? _mlController;
-  ml.StyleController? _mlStyle;
-  bool _mlStyleReady = false;
-  bool? _mlLastIsDark;
-  final ValueNotifier<({double bearing, double pitch})> _mlCameraTelemetry =
-      ValueNotifier<({double bearing, double pitch})>((
-        bearing: 0.0,
-        pitch: 50.0,
-      ));
-
-  bool get _shouldUseWebVectorMap =>
-      kIsWeb && AppSettings.instance.useVectorMapNotifier.value;
-
-  String _colorHex(Color c) {
-    final argb = c.toARGB32() & 0x00FFFFFF;
-    return '#${argb.toRadixString(16).padLeft(6, '0')}';
-  }
-
-  Future<void> _syncWebMapLibreLayers(bool isDark) async {
-    final style = _mlStyle;
-    if (style == null || !_mlStyleReady || !mounted) return;
-    try {
-      final showMarkers = AppSettings.instance.showPotholesNotifier.value;
-      final filtered = showMarkers
-          ? _effectivePotholes
-          : const <PotholeMarker>[];
-
-      final hazardItems = filtered.map((p) {
-        final cls = DpwhStandards.classifyByName(p.primaryDefect);
-        final color = p.status == 'pending'
-            ? const Color(0xFFF59E0B)
-            : (p.status == 'rejected'
-                  ? const Color(0xFF94A3B8)
-                  : cls.color);
-        return <String, Object?>{
-          'id': p.docId ?? p.id?.toString() ?? '',
-          'lat': p.location.latitude,
-          'lng': p.location.longitude,
-          'color': _colorHex(color),
-          'defect': p.primaryDefect,
-          'status': p.status,
-        };
-      });
-      final hazardsGeoJson = RoadSenseMapLibreStyle.buildHazardsGeoJson(
-        hazardItems,
-      );
-
-      final routes = <List<List<double>>>[
-        for (final r in _alternativeRoutes)
-          <List<double>>[
-            for (final pt in r) <double>[pt.longitude, pt.latitude],
-          ],
-      ];
-      final routesGeoJson = RoadSenseMapLibreStyle.buildRoutesGeoJson(
-        routes,
-        _selectedRouteIndex,
-      );
-
-      Future<void> upsertGeoJsonSource(String id, String data) async {
-        final existing = style.sources[id];
-        if (existing is ml.GeoJsonSource) {
-          await style.sources.updateGeoJsonData(id, ml.GeoJsonData.text(data));
-        } else {
-          await style.sources.add(
-            ml.GeoJsonSource.data(id: id, data: ml.GeoJsonData.text(data)),
-          );
-        }
-      }
-
-      if (style.sources['rs-web-poblacion-src'] == null) {
-        await style.sources.add(
-          ml.GeoJsonSource.data(
-            id: 'rs-web-poblacion-src',
-            data: ml.GeoJsonData.text(
-              RoadSenseMapLibreStyle.buildPoblacionBoundaryGeoJson(),
-            ),
-          ),
-        );
-      }
-      await upsertGeoJsonSource('rs-web-routes-src', routesGeoJson);
-      await upsertGeoJsonSource('rs-web-hazards-src', hazardsGeoJson);
-
-      if (style.layers['rs-web-poblacion-fill'] == null) {
-        await style.layers.add(
-          ml.FillStyleLayer(
-            id: 'rs-web-poblacion-fill',
-            sourceId: 'rs-web-poblacion-src',
-            color: const ml.Expression.literal(Color(0x14DC2626)),
-          ),
-        );
-      }
-
-      if (style.layers['rs-web-poblacion-outline'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-web-poblacion-outline',
-            sourceId: 'rs-web-poblacion-src',
-            color: const ml.Expression.literal(Color(0xFFDC2626)),
-            width: const ml.Expression.literal(2.2),
-            dasharray: const ml.Expression.literal([2.5, 2.0]),
-          ),
-        );
-      }
-
-      if (style.layers['rs-web-routes-alt'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-web-routes-alt',
-            sourceId: 'rs-web-routes-src',
-            filter: const ml.Expression.raw(['==', ['get', 'isActive'], 0]),
-            cap: const ml.Expression.literal(ml.LineCap.round),
-            join: const ml.Expression.literal(ml.LineJoin.round),
-            color: ml.Expression.literal(
-              isDark ? const Color(0xFF475569) : const Color(0xFF94A3B8),
-            ),
-            width: const ml.Expression.literal(4.5),
-            opacity: const ml.Expression.literal(0.75),
-          ),
-        );
-      }
-
-      if (style.layers['rs-web-routes-casing'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-web-routes-casing',
-            sourceId: 'rs-web-routes-src',
-            filter: const ml.Expression.raw(['==', ['get', 'isActive'], 1]),
-            cap: const ml.Expression.literal(ml.LineCap.round),
-            join: const ml.Expression.literal(ml.LineJoin.round),
-            color: const ml.Expression.literal(Color(0xFF1E3A8A)),
-            width: const ml.Expression.literal(10.0),
-          ),
-        );
-      }
-
-      if (style.layers['rs-web-routes-active'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-web-routes-active',
-            sourceId: 'rs-web-routes-src',
-            filter: const ml.Expression.raw(['==', ['get', 'isActive'], 1]),
-            cap: const ml.Expression.literal(ml.LineCap.round),
-            join: const ml.Expression.literal(ml.LineJoin.round),
-            color: const ml.Expression.literal(Color(0xFF38BDF8)),
-            width: const ml.Expression.literal(6.0),
-          ),
-        );
-      }
-
-      if (style.layers['rs-web-hazards-circles'] == null) {
-        await style.layers.add(
-          ml.CircleStyleLayer(
-            id: 'rs-web-hazards-circles',
-            sourceId: 'rs-web-hazards-src',
-            radius: const ml.Expression.literal(8.5),
-            color: const ml.Expression.raw(['get', 'color']),
-            strokeColor: const ml.Expression.literal(Colors.white),
-            strokeWidth: const ml.Expression.literal(2.0),
-            onClick: (event) {
-              final id = event.feature.properties['id']?.toString();
-              if (id == null || id.isEmpty) return;
-              final match = _effectivePotholes.where(
-                (p) => (p.docId ?? p.id?.toString() ?? '') == id,
-              );
-              if (match.isNotEmpty && mounted) {
-                setState(() {
-                  _selectedPothole = match.first;
-                  _searchedPlace = null;
-                });
-              }
-            },
-          ),
-        );
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _toggleWeb3dPitch() async {
-    final next3d = !AppSettings.instance.map3dTiltEnabledNotifier.value;
-    AppSettings.instance.map3dTiltEnabledNotifier.value = next3d;
-    final ctrl = _mlController;
-    if (ctrl != null) {
-      try {
-        await ctrl.animateCamera(
-          ml.CameraUpdate.position(pitch: next3d ? 50.0 : 0.0),
-          animation: const ml.CameraAnimation.ease(
-            duration: Duration(milliseconds: 380),
-          ),
-        );
-      } catch (_) {}
-    }
-    if (mounted) setState(() {});
-  }
-
-  Widget _buildWebMapLibreMap(bool isDark) {
-    final center = _initialUrlCenter ?? _currentPosition ?? _bulacanCenter;
-    final initPitch = AppSettings.instance.map3dTiltEnabledNotifier.value
-        ? 50.0
-        : 0.0;
-    if (_mlLastIsDark != null && _mlLastIsDark != isDark) {
-      _mlStyleReady = false;
-    }
-    _mlLastIsDark = isDark;
-    if (_mlStyleReady) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          unawaited(_syncWebMapLibreLayers(isDark));
-        }
-      });
-    }
-    return ml.MapLibreMap(
-      options: ml.MapOptions(
-        style: ml.MapStyle.json(
-          RoadSenseMapLibreStyle.buildStyleJson(isDark: isDark),
-        ),
-        initCamera: ml.CameraUpdate.position(
-          center: ml.Geographic(lon: center.longitude, lat: center.latitude),
-          zoom: _initialUrlZoom ?? 15.0,
-          pitch: initPitch,
-        ),
-        minZoom: 3.0,
-        maxZoom: 20.0,
-        maxPitch: 60.0,
-      ),
-      onMapCreated: (ctrl) {
-        _mlController = ctrl;
-      },
-      onStyleLoaded: (style) {
-        _mlStyle = style;
-        _mlStyleReady = true;
-        unawaited(_syncWebMapLibreLayers(isDark));
-      },
-      onCameraMove: (event) {
-        _mlCameraTelemetry.value = (
-          bearing: event.camera.bearing,
-          pitch: event.camera.pitch,
-        );
-      },
-    );
-  }
   double _lastMarkerZoom = 15;
   LatLng? _currentPosition;
   bool _isLocationDisabled = false;
@@ -669,28 +463,23 @@ class MapScreenState extends State<MapScreen>
     });
   }
 
+  AnimationController? _mapMoveController;
+  Timer? _reportMove;
+
+  void _cancelMapMove() {
+    _reportMove?.cancel();
+    _reportMove = null;
+    _mapMoveController?.dispose();
+    _mapMoveController = null;
+  }
+
   void _animatedMapMove(
     LatLng destLocation,
     double destZoom, {
     bool offsetForSidebar = false,
   }) {
-    final mlCtrl = _mlController;
-    if (_shouldUseWebVectorMap && mlCtrl != null) {
-      unawaited(
-        mlCtrl.animateCamera(
-          ml.CameraUpdate.position(
-            center: ml.Geographic(
-              lon: destLocation.longitude,
-              lat: destLocation.latitude,
-            ),
-            zoom: destZoom,
-          ),
-          animation: const ml.CameraAnimation.ease(
-            duration: Duration(milliseconds: 550),
-          ),
-        ),
-      );
-    }
+    if (!mounted || !widget.isMapActive) return;
+    _cancelMapMove();
     try {
       final startLat = _mapController.camera.center.latitude;
       final startLng = _mapController.camera.center.longitude;
@@ -712,9 +501,9 @@ class MapScreenState extends State<MapScreen>
         vsync: this,
       );
 
-      final Animation<double> animation = CurvedAnimation(
-        parent: controller,
-        curve: Curves.easeOutCubic,
+      _mapMoveController = controller;
+      final animation = controller.drive(
+        CurveTween(curve: Curves.easeOutCubic),
       );
 
       controller.addListener(() {
@@ -726,8 +515,14 @@ class MapScreenState extends State<MapScreen>
         } catch (_) {}
       });
 
-      controller.forward();
+      controller.forward().whenComplete(() {
+        if (_mapMoveController == controller) {
+          _mapMoveController = null;
+          controller.dispose();
+        }
+      });
     } catch (_) {
+      _cancelMapMove();
       try {
         _mapController.move(destLocation, destZoom);
       } catch (_) {}
@@ -787,17 +582,28 @@ class MapScreenState extends State<MapScreen>
     String? docId, [
     Map<String, dynamic>? data,
   ]) {
+    // A history link must open the requested report, even when another
+    // (active) defect occupies the very same point.
+    if (data != null) {
+      final status = reportStatus(data);
+      if (status == 'fixed' && !_reportFilter.statuses.contains('fixed')) {
+        _updateReportFilter(const WebReportFilter(statuses: {'fixed'}));
+      } else if (_reportFilter.statuses.isNotEmpty &&
+          !_reportFilter.statuses.contains(status)) {
+        _updateReportFilter(const WebReportFilter());
+      }
+    }
     PotholeMarker? target;
     if (docId != null && docId.isNotEmpty) {
-      for (final p in _effectivePotholes) {
+      for (final p in _listedReports) {
         if (p.docId == docId) {
           target = p;
           break;
         }
       }
     }
-    if (target == null) {
-      for (final p in _effectivePotholes) {
+    if (target == null && (docId == null || docId.isEmpty)) {
+      for (final p in _listedReports) {
         if ((p.location.latitude - location.latitude).abs() < 0.0001 &&
             (p.location.longitude - location.longitude).abs() < 0.0001) {
           target = p;
@@ -810,24 +616,24 @@ class MapScreenState extends State<MapScreen>
       final defectClass =
           DpwhStandards.classForReport(data) ??
           DpwhStandards.classifyByCode(dpwhCode);
+      final maintenance = DpwhStandards.maintenanceForReport(data, defectClass);
       target = PotholeMarker(
         docId: docId ?? '',
         location: location,
         imagePath: data['imageUrl'] as String? ?? '',
+        repairPhotos: RepairPhotos.fromMap(data),
         timestamp:
             (data['timestamp'] as Timestamp?)?.toDate() ?? DateTime.now(),
-        status: data['status'] as String? ?? 'pending',
+        status: reportStatus(data),
+        isResolved: reportStatus(data) == 'fixed',
         overallSeverity: data['overallSeverity'] as String? ?? 'medium',
         reporterEmail: data['reporterEmail'] as String? ?? '',
         reporterUid: data['reporterUid'] as String?,
         potholeCount: (data['potholeCount'] as num?)?.toInt() ?? 1,
         primaryDpwhCode: dpwhCode,
         primaryDefect: DpwhStandards.reportDefectName(data),
-        responseTime:
-            data['responseTime'] as String? ?? defectClass.responseTime,
-        correctiveMeasure:
-            data['correctiveMeasure'] as String? ??
-            defectClass.correctiveMeasure,
+        responseTime: maintenance.responseTime,
+        correctiveMeasure: maintenance.correctiveMeasure,
         barangay: data['barangay'] as String? ?? '',
         city: data['city'] as String? ?? '',
         province: data['province'] as String? ?? '',
@@ -860,8 +666,11 @@ class MapScreenState extends State<MapScreen>
       _isSearchHistoryOpen = false;
     });
 
-    Future.delayed(const Duration(milliseconds: 220), () {
-      if (mounted) _animatedMapMove(location, 17.5);
+    _cancelMapMove();
+    _reportMove = Timer(const Duration(milliseconds: 220), () {
+      if (mounted && _selectedPothole == target) {
+        _animatedMapMove(location, 17.5);
+      }
     });
   }
 
@@ -893,6 +702,16 @@ class MapScreenState extends State<MapScreen>
     }
   }
 
+  // Only the report browser sees repairs. Navigation, nearby counts and
+  // alerts keep using the separate live hazard list.
+  List<PotholeMarker> get _listedReports {
+    final reports = _effectivePotholes;
+    if (_reportFilter.statuses.contains('fixed')) {
+      reports.addAll(widget.fixedReports);
+    }
+    return reports;
+  }
+
   void _syncInitialReportSelection() {
     final desiredId = widget.initialReportId?.trim();
     if (desiredId == null || desiredId.isEmpty) {
@@ -908,7 +727,7 @@ class MapScreenState extends State<MapScreen>
         _selectedPothole?.docId == desiredId) {
       return;
     }
-    for (final p in _effectivePotholes) {
+    for (final p in _listedReports) {
       if (p.docId == desiredId) {
         _appliedInitialReportId = desiredId;
         if (mounted) {
@@ -927,11 +746,11 @@ class MapScreenState extends State<MapScreen>
 
   PotholeMarker? _findMarkerForItem(WebReportItem item) {
     if (item.docId.isNotEmpty) {
-      for (final p in _effectivePotholes) {
+      for (final p in _listedReports) {
         if (p.docId == item.docId) return p;
       }
     }
-    for (final p in _effectivePotholes) {
+    for (final p in _listedReports) {
       if ((p.location.latitude - item.location.latitude).abs() < 1e-6 &&
           (p.location.longitude - item.location.longitude).abs() < 1e-6) {
         return p;
@@ -942,7 +761,7 @@ class MapScreenState extends State<MapScreen>
 
   WebReportQueryResult _computeReportQuery() {
     final showRejected = _reportFilter.statuses.contains('rejected');
-    final dataset = _effectivePotholes
+    final dataset = _listedReports
         .where(
           (p) =>
               p.status != 'deleted' && (p.status != 'rejected' || showRejected),
@@ -975,7 +794,7 @@ class MapScreenState extends State<MapScreen>
       if (item.docId.isNotEmpty) visibleIds.add(item.docId);
       visibleCoords.add(_potholeKey(item.location));
     }
-    return _effectivePotholes
+    return _listedReports
         .where((p) {
           if (p.status == 'deleted') return false;
           if (p.status == 'rejected' &&
@@ -1027,6 +846,13 @@ class MapScreenState extends State<MapScreen>
   }
 
   void _updateReportFilter(WebReportFilter next) {
+    final fixed = next.statuses.contains('fixed');
+    if (fixed != _reportFilter.statuses.contains('fixed')) {
+      widget.onShowFixedReports?.call(fixed);
+      if (!fixed && _selectedPothole?.status == 'fixed') {
+        _setSelectedPothole(null, notify: true, animate: false);
+      }
+    }
     final enableBounds = next.onlyInMapBounds && !_reportFilter.onlyInMapBounds;
     setState(() {
       _reportFilter = next;
@@ -1326,6 +1152,15 @@ class MapScreenState extends State<MapScreen>
   String? _routeErrorMessage;
   bool _routeUsingCachedGeometry = false;
   bool _isCompactRouteDrawerExpanded = true;
+  bool? _isLandscapeRouteDrawerExpanded;
+
+  bool get _usesAndroidLandscapePlanner {
+    final size = MediaQuery.sizeOf(context);
+    return defaultTargetPlatform == TargetPlatform.android &&
+        size.width < 900 &&
+        size.width > size.height &&
+        size.height < 560;
+  }
 
   // Pothole Proximity Alert & Route Advisor
   late final FlutterTts _tts = FlutterTts();
@@ -1418,6 +1253,7 @@ class MapScreenState extends State<MapScreen>
   void _setPendingMarkerDefect(String defect) {
     setState(() => _pendingMarkerDefect = defect);
   }
+
   Completer<LatLng?>? _pinPickerCompleter;
 
   static const double _snapRadiusMeters = 35.0;
@@ -1551,6 +1387,7 @@ class MapScreenState extends State<MapScreen>
   @override
   void initState() {
     super.initState();
+    DataSaver.instance.addListener(_applyDataSaver);
     DeveloperMarkers.instance.addListener(_onDeveloperMarkersChanged);
     AppSettings.instance.devMockModeNotifier.addListener(
       _onDeveloperMarkersChanged,
@@ -1621,7 +1458,7 @@ class MapScreenState extends State<MapScreen>
     }
 
     if (!_searchFocusNode.hasFocus) return false;
-    final dataset = _effectivePotholes
+    final dataset = _listedReports
         .where((p) => p.status != 'deleted')
         .map((p) => p.toReportItem())
         .toList(growable: false);
@@ -2234,6 +2071,14 @@ class MapScreenState extends State<MapScreen>
   void didUpdateWidget(covariant MapScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isMapActive != widget.isMapActive) {
+      if (!widget.isMapActive) _cancelMapMove();
+      if (_reportFilter.statuses.contains('fixed')) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _reportFilter.statuses.contains('fixed')) {
+            widget.onShowFixedReports?.call(widget.isMapActive);
+          }
+        });
+      }
       if (widget.isMapActive) {
         _startFollowing();
       } else {
@@ -2249,13 +2094,27 @@ class MapScreenState extends State<MapScreen>
       unawaited(_refreshRouteAwarePotholeState());
     }
     if (oldWidget.initialReportId != widget.initialReportId ||
+        oldWidget.fixedReports != widget.fixedReports ||
         oldSig != newSig) {
+      final selectedId = _selectedPothole?.docId;
+      if (selectedId != null && !DeveloperMarkers.owns(selectedId)) {
+        _selectedPothole = _listedReports
+            .where((p) => p.docId == selectedId)
+            .firstOrNull;
+      }
       _syncInitialReportSelection();
     }
   }
 
+  void _applyDataSaver() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    DataSaver.instance.removeListener(_applyDataSaver);
+    _cancelMapMove();
+    _gpsAccuracy.dispose();
     DeveloperMarkers.instance.removeListener(_onDeveloperMarkersChanged);
     AppSettings.instance.devMockModeNotifier.removeListener(
       _onDeveloperMarkersChanged,
@@ -2541,6 +2400,63 @@ class MapScreenState extends State<MapScreen>
     );
   }
 
+  final _gpsTracker = GpsTrackerSmoother();
+
+  final _gpsAccuracy = GpsAccuracyMonitor();
+  DateTime? _lastGpsProximityCheck;
+
+  void _onGpsPosition(Position position) {
+    if (!mounted || !_gpsAccuracy.isNew(position.timestamp)) return;
+    final result = _gpsTracker.ingestFix(GpsFixSample.fromPosition(position));
+    _gpsAccuracy.record(
+      position.timestamp,
+      position.accuracy,
+      accepted: result.accepted,
+    );
+    final newPos = result.filteredPosition;
+    if (!result.accepted || newPos == null) return;
+    _lastRealGpsPosition = _cachedGlobalPosition = newPos;
+    if (_useMockLocation) return;
+    _lastGpsAccuracyMeters = position.accuracy;
+    _lastGpsSpeedMps = result.speedMps;
+    _lastGpsTimestamp = position.timestamp;
+    if (result.fusedHeadingDeg != null) {
+      _lastHeadingNotifier.value = result.fusedHeadingDeg;
+    }
+    final changed = newPos != _currentPosition;
+    final lastCheck = _lastGpsProximityCheck;
+    if (!changed &&
+        lastCheck != null &&
+        position.timestamp.difference(lastCheck) < const Duration(seconds: 2)) {
+      return;
+    }
+    _lastGpsProximityCheck = position.timestamp;
+    if (changed) setState(() => _currentPosition = newPos);
+    _checkPotholeProximity(
+      newPos,
+      gpsAccuracyMeters: position.accuracy,
+      headingDeg: result.fusedHeadingDeg,
+      speedMps: result.speedMps,
+      timestamp: position.timestamp,
+    );
+    if (!changed) return;
+    unawaited(_autoAdjustRouteToCurrentPath(newPos));
+
+    if (_followMode != FollowMode.none) {
+      if (_destination != null) {
+        double heading = _lastHeadingNotifier.value ?? 0;
+        final LatLng cameraCenter = _lookAheadPoint(
+          newPos,
+          heading,
+          _lookAheadOffset,
+        );
+        _mapController.move(cameraCenter, _mapController.camera.zoom);
+      } else {
+        _mapController.move(newPos, _mapController.camera.zoom);
+      }
+    }
+  }
+
   void _startFollowing() {
     _positionSubscription?.cancel();
     _positionSubscription = null;
@@ -2558,52 +2474,14 @@ class MapScreenState extends State<MapScreen>
         Geolocator.getPositionStream(
           locationSettings: const LocationSettings(
             accuracy: LocationAccuracy.bestForNavigation,
-            distanceFilter: 3,
+            distanceFilter: 0,
           ),
         ).listen(
-          (Position position) {
-            if (!widget.isMapActive || !mounted) return;
-            final gpsPos = LatLng(position.latitude, position.longitude);
-            _lastRealGpsPosition = gpsPos;
-            _lastGpsAccuracyMeters = position.accuracy;
-            _lastGpsSpeedMps = position.speed;
-            _lastGpsTimestamp = position.timestamp;
-            if (position.heading >= 0) {
-              _lastHeadingNotifier.value = position.heading;
-            }
-
-            if (_useMockLocation) {
-              return;
-            }
-
-            final newPos = gpsPos;
-            if (mounted) {
-              setState(() => _currentPosition = newPos);
-            }
-            _checkPotholeProximity(
-              newPos,
-              gpsAccuracyMeters: position.accuracy,
-              headingDeg: position.heading >= 0 ? position.heading : null,
-              speedMps: position.speed,
-              timestamp: position.timestamp,
-            );
-            unawaited(_autoAdjustRouteToCurrentPath(newPos));
-
-            if (_followMode != FollowMode.none) {
-              if (_destination != null) {
-                double heading = _lastHeadingNotifier.value ?? position.heading;
-                final LatLng cameraCenter = _lookAheadPoint(
-                  newPos,
-                  heading,
-                  _lookAheadOffset,
-                );
-                _mapController.move(cameraCenter, _mapController.camera.zoom);
-              } else {
-                _mapController.move(newPos, _mapController.camera.zoom);
-              }
-            }
+          (position) {
+            if (widget.isMapActive) _onGpsPosition(position);
           },
           onError: (Object error, StackTrace _) {
+            if (mounted) _gpsAccuracy.unavailable();
             debugPrint('Location stream unavailable: $error');
             _positionSubscription?.cancel();
             _positionSubscription = null;
@@ -2908,9 +2786,24 @@ class MapScreenState extends State<MapScreen>
             ? _routeDistances[activeIndex]
             : _calculatePolylineDistanceMeters(activeRouteForAdvisor);
 
+        final int routePotholes =
+            (_activeRouteIndex != null &&
+                _activeRouteIndex!.routeIndex == activeIndex)
+            ? _activeRouteIndex!.summary.distinctPotholeCount
+            : (activeIndex < _routePotholeCounts.length
+                  ? _routePotholeCounts[activeIndex]
+                  : _p2pHazardCount);
+        final double accurateTotalDur = totalDur > 0
+            ? _calculateAccurateEtaSeconds(
+                totalDur,
+                distanceMeters: totalDist,
+                potholeCount: routePotholes,
+              )
+            : 0.0;
+
         double etaSeconds = 0;
-        if (totalDist > 0 && totalDur > 0) {
-          etaSeconds = (nearestDistMeters / totalDist) * totalDur;
+        if (totalDist > 0 && accurateTotalDur > 0) {
+          etaSeconds = (nearestDistMeters / totalDist) * accurateTotalDur;
         } else {
           etaSeconds = nearestDistMeters / 9.72;
         }
@@ -4153,6 +4046,7 @@ class MapScreenState extends State<MapScreen>
       _routeUsingCachedGeometry = fromCache;
       _isSearchVisible = true;
       _isCompactRouteDrawerExpanded = true;
+      _isLandscapeRouteDrawerExpanded = null;
       _followMode = FollowMode.none;
       _nearestPotholeInfo = 'Clear ahead';
       _upcomingHazard = null;
@@ -4184,43 +4078,16 @@ class MapScreenState extends State<MapScreen>
 
     final bounds = LatLngBounds(LatLng(minLat, minLng), LatLng(maxLat, maxLng));
 
-    final mlCtrl = _mlController;
-    if (_shouldUseWebVectorMap && mlCtrl != null) {
-      unawaited(
-        mlCtrl.animateCamera(
-          ml.CameraUpdate.bounds(
-            ml.GeoBox(
-              west: minLng,
-              south: minLat,
-              east: maxLng,
-              north: maxLat,
-            ),
-            padding: const EdgeInsets.only(
-              top: 140,
-              bottom: 180,
-              left: 60,
-              right: 60,
-            ),
-            maxZoom: 17.5,
-          ),
-          animation: const ml.CameraAnimation.ease(
-            duration: Duration(milliseconds: 550),
-          ),
-        ),
-      );
-    }
-
     try {
+      final height = _mapController.camera.nonRotatedSize.height;
+      final padding = _usesAndroidLandscapePlanner
+          ? EdgeInsets.symmetric(
+              vertical: math.min(72.0, height * 0.3),
+              horizontal: 48,
+            )
+          : const EdgeInsets.fromLTRB(60, 140, 60, 180);
       _mapController.fitCamera(
-        CameraFit.bounds(
-          bounds: bounds,
-          padding: const EdgeInsets.only(
-            top: 140,
-            bottom: 180,
-            left: 60,
-            right: 60,
-          ),
-        ),
+        CameraFit.bounds(bounds: bounds, padding: padding),
       );
     } catch (_) {}
   }
@@ -5513,7 +5380,7 @@ class MapScreenState extends State<MapScreen>
       if (mounted && revision == _searchRevision) {
         setState(() => _isSearchingPlaces = false);
       }
-      print("Multi-Source Autocomplete Error: $e");
+      debugPrint("Multi-Source Autocomplete Error: $e");
     }
   }
 
@@ -5529,8 +5396,8 @@ class MapScreenState extends State<MapScreen>
     // Asynchronous network geocoders
     final results = await Future.wait([
       _fetchPhotonOsmCandidates(normalizedQuery),
-      _fetchNominatimCandidates(normalizedQuery),
-      _fetchGeoapifyCandidates(normalizedQuery),
+      if (!DataSaver.instance.value) _fetchNominatimCandidates(normalizedQuery),
+      if (!DataSaver.instance.value) _fetchGeoapifyCandidates(normalizedQuery),
     ]);
     for (final list in results) {
       allCandidates.addAll(list);
@@ -5930,7 +5797,7 @@ class MapScreenState extends State<MapScreen>
         }
       }
     } catch (e) {
-      print('OSM Nominatim Geocode Error: $e');
+      debugPrint('OSM Nominatim Geocode Error: $e');
     }
 
     // 1b. Fallback: Query with country context if not specified
@@ -5989,7 +5856,7 @@ class MapScreenState extends State<MapScreen>
         }
       }
     } catch (e) {
-      print('Photon OSM Geocode Error: $e');
+      debugPrint('Photon OSM Geocode Error: $e');
     }
 
     // 3. Fallback: ORS Geocoding API
@@ -6026,7 +5893,7 @@ class MapScreenState extends State<MapScreen>
         }
       }
     } catch (e) {
-      print('ORS Geocoding error for "$text": $e');
+      debugPrint('ORS Geocoding error for "$text": $e');
     }
 
     // 4. Last Fallback: Local Bulacan Barangay Registry (high confidence exact matches only)
@@ -6244,7 +6111,7 @@ class MapScreenState extends State<MapScreen>
         }
       }
     } catch (e) {
-      print('Project-OSRM Routing Error: $e');
+      debugPrint('Project-OSRM Routing Error: $e');
     }
 
     // 2. Secondary Fallback: OpenRouteService Directions API
@@ -6313,7 +6180,7 @@ class MapScreenState extends State<MapScreen>
           }
         }
       } catch (e) {
-        print('ORS fallback routing attempt failed: $e');
+        debugPrint('ORS fallback routing attempt failed: $e');
       }
     }
 
@@ -6400,7 +6267,9 @@ class MapScreenState extends State<MapScreen>
   Future<void> _activateWebGps() async {
     await _determinePosition(requestPermission: true);
     if (!mounted) return;
-    if (_isPermissionDenied || _isLocationDisabled || _currentPosition == null) {
+    if (_isPermissionDenied ||
+        _isLocationDisabled ||
+        _currentPosition == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -6475,26 +6344,13 @@ class MapScreenState extends State<MapScreen>
           timeLimit: Duration(seconds: 5),
         ),
       );
-      final livePosition = LatLng(position.latitude, position.longitude);
-      _lastRealGpsPosition = livePosition;
-
       if (mounted) {
-        setState(() {
-          _lastGpsAccuracyMeters = position.accuracy;
-          _lastGpsSpeedMps = position.speed;
-          _lastGpsTimestamp = position.timestamp;
-          if (!_useMockLocation) {
-            _currentPosition = livePosition;
-            _cachedGlobalPosition = livePosition;
-          }
-        });
-        if (_currentPosition != null) {
-          _checkPotholeProximity(_currentPosition!);
-        }
+        _onGpsPosition(position);
         _startFollowing();
       }
     } catch (e) {
-      print('Location fetch error or timeout: $e');
+      if (mounted) _gpsAccuracy.unavailable();
+      debugPrint('Location fetch error or timeout: $e');
       if (mounted) {
         setState(() {
           _currentPosition ??= _cachedGlobalPosition ?? _bulacanCenter;
@@ -6515,18 +6371,8 @@ class MapScreenState extends State<MapScreen>
     if (!mounted) return;
 
     final isDark = AppSettings.instance.isDarkMode;
-    final isApproved = pothole.status == 'approved';
-    final isRejected = pothole.status == 'rejected';
-
-    final Color statusColor = isApproved
-        ? const Color(0xFF10B981)
-        : (isRejected ? const Color(0xFFEF4444) : const Color(0xFFF59E0B));
-    final IconData statusIcon = isApproved
-        ? Icons.verified_rounded
-        : (isRejected ? Icons.cancel_rounded : Icons.schedule_rounded);
-    final String statusLabel = isApproved
-        ? 'VERIFIED'
-        : (isRejected ? 'REJECTED' : 'PENDING REVIEW');
+    final isFixed = pothole.isResolved || pothole.status == 'fixed';
+    final (statusColor, statusIcon, statusLabel) = pothole._displayStatus;
 
     final Color severityColor = const Color(0xFF0284C7);
 
@@ -6603,7 +6449,7 @@ class MapScreenState extends State<MapScreen>
                             Row(
                               children: [
                                 Text(
-                                  'Pothole Hazard Report',
+                                  isFixed ? 'Repair record' : 'Pothole report',
                                   style: TextStyle(
                                     color: isDark
                                         ? Colors.white
@@ -6640,7 +6486,9 @@ class MapScreenState extends State<MapScreen>
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              'Surveyed road surface telemetry and hazard inspection',
+                              isFixed
+                                  ? 'Marked as fixed'
+                                  : 'Road inspection details',
                               style: TextStyle(
                                 color: isDark
                                     ? const Color(0xFF94A3B8)
@@ -7045,7 +6893,7 @@ class MapScreenState extends State<MapScreen>
                                       ),
                                     ),
                                     child: Text(
-                                      pothole.correctiveMeasure,
+                                      pothole.responseTime,
                                       style: const TextStyle(
                                         color: Color(0xFF2563EB),
                                         fontSize: 10.5,
@@ -7057,7 +6905,7 @@ class MapScreenState extends State<MapScreen>
                               ),
                               const SizedBox(height: 10),
                               Text(
-                                'Standard Corrective Measure:',
+                                'Recommended Action:',
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w600,
@@ -7191,7 +7039,21 @@ class MapScreenState extends State<MapScreen>
                             },
                           ),
                         ),
-                        if (isAdminUser) ...[
+                        if (isFixed && pothole.repairPhotos.hasEvidence)
+                          RepairPhotosButton(
+                            photos: pothole.repairPhotos,
+                            original: pothole.imagePath,
+                          ),
+                        if (isAdminUser &&
+                            (isFixed || pothole.status == 'approved') &&
+                            (pothole.docId?.isNotEmpty ?? false))
+                          ReportRepairButton(
+                            reportId: pothole.docId!,
+                            fixed: isFixed,
+                            originalPhoto: pothole.imagePath,
+                            onSaved: () => Navigator.of(ctx).pop(),
+                          ),
+                        if (isAdminUser && !isFixed) ...[
                           const SizedBox(height: 20),
                           Divider(
                             height: 1,
@@ -7792,7 +7654,7 @@ class MapScreenState extends State<MapScreen>
 
       await _calculateRoute(destLoc, customOrigin: originLoc);
     } catch (e) {
-      print('Routing Error: $e');
+      debugPrint('Routing Error: $e');
       setState(() => _isRouting = false);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -8142,8 +8004,7 @@ class MapScreenState extends State<MapScreen>
       }
 
       if (bestOtherDist < 30.0) {
-        final double frac =
-            fallbackFractions[rIdx % fallbackFractions.length];
+        final double frac = fallbackFractions[rIdx % fallbackFractions.length];
         bestPt = pts[(pts.length * frac).round().clamp(1, pts.length - 2)];
       }
       placed.add(bestPt);
@@ -8538,6 +8399,7 @@ class MapScreenState extends State<MapScreen>
     required WebReportQueryResult queryResult,
     required List<WebUnifiedSearchSuggestion> unifiedSuggestions,
     required Widget routePlannerContent,
+    bool phoneControls = false,
   }) {
     final activeFilters = _reportFilter.activeFilterCount;
     return Column(
@@ -8995,6 +8857,16 @@ class MapScreenState extends State<MapScreen>
                 viewportWidth > viewportHeight && viewportHeight < 560;
             final bool isCompactViewport = viewportWidth < 420;
             final bool isCompactWorkspace = kIsWeb && viewportWidth < 900;
+            final bool useAndroidPhoneMap =
+                defaultTargetPlatform == TargetPlatform.android &&
+                (viewportWidth < 600 ||
+                    (viewportWidth < 900 && isPhoneLandscape));
+            final bool showPhoneRoutePreview =
+                useAndroidPhoneMap &&
+                !_isRoutePlanningMode &&
+                _isP2pPillVisible &&
+                _p2pPoint != null;
+
             final double sidePanelWidth = viewportWidth < 1180
                 ? WebDesign.mapPanelCompactWidth
                 : WebDesign.mapPanelWidth;
@@ -9073,7 +8945,11 @@ class MapScreenState extends State<MapScreen>
               potholeCount: activePotholeCount,
             );
 
+            final bool useLandscapePlanner = _usesAndroidLandscapePlanner;
+            final bool landscapePlannerExpanded =
+                _isLandscapeRouteDrawerExpanded ?? _routePoints.isEmpty;
             final Widget routePlannerWidget = _buildRoutePlanningContent(
+              scrollAll: useLandscapePlanner,
               isDark: isDark,
               isClearAhead: isClearAhead,
               distStr: distStr,
@@ -9105,9 +8981,7 @@ class MapScreenState extends State<MapScreen>
                         setState(() => _isMapDragging = false);
                       }
                     },
-                    child: _shouldUseWebVectorMap
-                        ? _buildWebMapLibreMap(isDark)
-                        : FlutterMap(
+                    child: FlutterMap(
                       mapController: _mapController,
                       options: MapOptions(
                         initialCenter:
@@ -9126,10 +9000,7 @@ class MapScreenState extends State<MapScreen>
                         onTap: (_, point) {
                           if (_isPlacingMarker) {
                             setState(() => _pendingMarkerLocation = point);
-                            _animatedMapMove(
-                              point,
-                              _mapController.camera.zoom,
-                            );
+                            _animatedMapMove(point, _mapController.camera.zoom);
                           } else if (_isEditingDevLocation) {
                             setState(() => _pendingDevLocation = point);
                           } else if (_isRoutePlanningMode) {
@@ -9372,11 +9243,11 @@ class MapScreenState extends State<MapScreen>
                               tileDisplay: const TileDisplay.fadeIn(
                                 duration: Duration(milliseconds: 120),
                               ),
-                              panBuffer: 2,
+                              panBuffer: DataSaver.instance.panBuffer(2),
                               keepBuffer: 6,
                               minZoom: 3,
                               maxZoom: 20,
-                              maxNativeZoom: 20,
+                              maxNativeZoom: DataSaver.instance.maxNativeZoom,
                             );
                           },
                         ),
@@ -9459,7 +9330,7 @@ class MapScreenState extends State<MapScreen>
                         if (_showHeatmap)
                           CircleLayer(
                             key: const ValueKey('pothole_heatmap'),
-                            circles: filteredMarkers.map((p) {
+                            circles: filteredMarkers.where((p) => !_isReportExcluded(p)).map((p) {
                               final severity = p.overallSeverity.toLowerCase();
                               final Color color = severity == 'high'
                                   ? const Color(0xFFEF4444)
@@ -9632,8 +9503,8 @@ class MapScreenState extends State<MapScreen>
                                         status: pothole.status,
                                         severity: pothole.overallSeverity,
                                         primaryDefect: pothole.primaryDefect,
-                                        secondaryDefects: DpwhStandards
-                                            .extractDetectionClassNames(
+                                        secondaryDefects:
+                                            DpwhStandards.extractDetectionClassNames(
                                               pothole.detections,
                                             ),
                                         count: pothole.potholeCount,
@@ -10148,6 +10019,7 @@ class MapScreenState extends State<MapScreen>
                               queryResult: queryResult,
                               unifiedSuggestions: unifiedSuggestions,
                               routePlannerContent: routePlannerWidget,
+                              phoneControls: useAndroidPhoneMap,
                             ),
                           )
                         : _buildCompactTopBar(
@@ -10155,6 +10027,7 @@ class MapScreenState extends State<MapScreen>
                             queryResult: queryResult,
                             unifiedSuggestions: unifiedSuggestions,
                             routePlannerContent: routePlannerWidget,
+                            phoneControls: useAndroidPhoneMap,
                           ),
                   ),
 
@@ -10208,8 +10081,7 @@ class MapScreenState extends State<MapScreen>
                         (_destination != null &&
                             _alternativeRoutes.isNotEmpty)))
                   Positioned(
-                    top:
-                        (isPhoneLandscape && isCompactWorkspace)
+                    top: (isPhoneLandscape && isCompactWorkspace)
                         ? 8
                         : ((_reportFilter.onlyInMapBounds &&
                                   _hasUnsearchedMapMove)
@@ -10217,7 +10089,9 @@ class MapScreenState extends State<MapScreen>
                               : (isCompactWorkspace ? 72 : 16)),
                     left: isCompactWorkspace
                         ? (isPhoneLandscape
-                              ? (12 + math.min(360.0, viewportWidth * 0.48) + 10)
+                              ? (12 +
+                                    math.min(360.0, viewportWidth * 0.48) +
+                                    10)
                               : 12)
                         : (_isSidePanelCollapsed ? 228 : 16),
                     right: isCompactWorkspace
@@ -10235,26 +10109,59 @@ class MapScreenState extends State<MapScreen>
                           activePotholeCount: activePotholeCount,
                           nearestInfo: _nearestPotholeInfo,
                           nextPotholeEta: _nextPotholeEta,
+                          hideClearStatus:
+                              showPhoneRoutePreview ||
+                              (useLandscapePlanner &&
+                                  _isRoutePlanningMode &&
+                                  _routePoints.isNotEmpty),
                         ),
                       ),
                     ),
                   ),
 
                 // 3b. Responsive <900px Bottom Route Planning Drawer
-                if (kIsWeb &&
-                    widget.isMapActive &&
-                    isCompactWorkspace &&
+                if (widget.isMapActive &&
+                    (isCompactWorkspace || useLandscapePlanner) &&
                     _isRoutePlanningMode)
                   Positioned(
                     left: 12,
-                    right: 12,
+                    right: useLandscapePlanner ? null : 12,
+                    width: useLandscapePlanner
+                        ? math.min(360.0, viewportWidth * 0.48)
+                        : null,
+                    top: useLandscapePlanner && landscapePlannerExpanded
+                        ? 8
+                        : null,
                     bottom: 12,
                     child: _buildCompactRouteBottomDrawer(
+                      landscape: useLandscapePlanner,
+                      expanded: useLandscapePlanner
+                          ? landscapePlannerExpanded
+                          : _isCompactRouteDrawerExpanded,
                       isDark: isDark,
                       distStr: distStr,
                       totalEtaStr: totalEtaStr,
                       activePotholeCount: activePotholeCount,
                       routePlannerWidget: routePlannerWidget,
+                    ),
+                  ),
+
+                if (widget.isMapActive &&
+                    !_isRoutePlanningMode &&
+                    !_isLocationDisabled &&
+                    !_isPermissionDenied &&
+                    !_useMockLocation &&
+                    !_isSimulatingRoute)
+                  Positioned(
+                    top: isCompactWorkspace ? 76 : 16,
+                    right: 16,
+                    child: IgnorePointer(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: viewportWidth * .65,
+                        ),
+                        child: GpsIndicator(monitor: _gpsAccuracy),
+                      ),
                     ),
                   ),
 
@@ -10446,107 +10353,110 @@ class MapScreenState extends State<MapScreen>
                   ),
 
                 // RIGHT SIDE ACTION BUTTONS (Google Maps Controls Stack)
-                Positioned(
-                  right: 16,
-                  bottom: 32,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      // Route Switcher / Cycle Controller
-                      if (_alternativeRoutes.length > 1) ...[
-                        Container(
-                          height: 42,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF2563EB),
-                            borderRadius: BorderRadius.circular(21),
-                            boxShadow: [
-                              BoxShadow(
-                                color: const Color(
-                                  0xFF2563EB,
-                                ).withValues(alpha: 0.35),
-                                blurRadius: 10,
-                                offset: const Offset(0, 3),
-                              ),
-                            ],
-                          ),
-                          child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                              onTap: _cycleRoutes,
+                if (!useAndroidPhoneMap)
+                  Positioned(
+                    right: 16,
+                    bottom: 32,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        // Route Switcher / Cycle Controller
+                        if (_alternativeRoutes.length > 1) ...[
+                          Container(
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF2563EB),
                               borderRadius: BorderRadius.circular(21),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: const Color(
+                                    0xFF2563EB,
+                                  ).withValues(alpha: 0.35),
+                                  blurRadius: 10,
+                                  offset: const Offset(0, 3),
                                 ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const Icon(
-                                      Icons.alt_route_rounded,
-                                      color: Colors.white,
-                                      size: 18,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      'Route ${_selectedRouteIndex + 1}/${_alternativeRoutes.length}',
-                                      style: const TextStyle(
+                              ],
+                            ),
+                            child: Material(
+                              color: Colors.transparent,
+                              child: InkWell(
+                                onTap: _cycleRoutes,
+                                borderRadius: BorderRadius.circular(21),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.alt_route_rounded,
                                         color: Colors.white,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.bold,
+                                        size: 18,
                                       ),
-                                    ),
-                                    if (_potholesOnRoute.isNotEmpty) ...[
                                       const SizedBox(width: 6),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 2,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: Colors.white.withValues(
-                                            alpha: 0.25,
-                                          ),
-                                          borderRadius: BorderRadius.circular(
-                                            10,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          '${_potholesOnRoute.length} ⚠️',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 10,
-                                            fontWeight: FontWeight.bold,
-                                          ),
+                                      Text(
+                                        'Route ${_selectedRouteIndex + 1}/${_alternativeRoutes.length}',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.bold,
                                         ),
                                       ),
+                                      if (_potholesOnRoute.isNotEmpty) ...[
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Colors.white.withValues(
+                                              alpha: 0.25,
+                                            ),
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            '${_potholesOnRoute.length} ⚠️',
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ],
-                                  ],
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                        const SizedBox(height: 12),
-                      ],
+                          const SizedBox(height: 12),
+                        ],
 
-                      // Unified Modern GIS Control Dock
-                      if (AppSettings.instance.devMockModeEnabled) ...[
-                        FloatingActionButton.small(
-                          heroTag: 'developer_custom_markers',
-                          tooltip: 'Custom markers (local)',
-                          onPressed: _startMarkerPlacement,
-                          child: const Icon(Icons.add_location_alt_outlined),
-                        ),
-                        const SizedBox(height: 12),
+                        // Unified Modern GIS Control Dock
+                        if (AppSettings.instance.devMockModeEnabled) ...[
+                          FloatingActionButton.small(
+                            heroTag: 'developer_custom_markers',
+                            tooltip: 'Custom markers (local)',
+                            onPressed: _startMarkerPlacement,
+                            child: const Icon(Icons.add_location_alt_outlined),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        _buildGisControlDock(isDark),
                       ],
-                      _buildGisControlDock(isDark),
-                    ],
+                    ),
                   ),
-                ),
 
                 // Point-to-Point Location Pill (Draggable anywhere on screen, eye-friendly design)
-                if (_isP2pPillVisible && _p2pPoint != null)
+                if (!useAndroidPhoneMap &&
+                    _isP2pPillVisible &&
+                    _p2pPoint != null)
                   _p2pPillOffset == null
                       ? Positioned(
                           left: 0,
@@ -10570,7 +10480,7 @@ class MapScreenState extends State<MapScreen>
                             child: _buildPointToPointPill(isDark),
                           ),
                         )
-                else if (_tappedPoint != null)
+                else if (!useAndroidPhoneMap && _tappedPoint != null)
                   Positioned(
                     left: 0,
                     right: 0,
@@ -10585,20 +10495,59 @@ class MapScreenState extends State<MapScreen>
                     ),
                   ),
 
-                // Zoom-based distance scale bar (Google Maps style, always visible)
-                Positioned(
-                  right: 76,
-                  bottom: 36,
-                  child: SafeArea(
-                    child: MapScaleBar(
-                      controller: _mapController,
-                      isDark: isDark,
+                if (useAndroidPhoneMap && !_isRoutePlanningMode)
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 12,
+                    child: SafeArea(
+                      top: false,
+                      child: Column(
+                        key: const ValueKey('android-web-map-bottom'),
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.end,
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              MapScaleBar(
+                                controller: _mapController,
+                                isDark: isDark,
+                              ),
+                              _buildGisControlDock(isDark, compact: true),
+                            ],
+                          ),
+                          if (showPhoneRoutePreview ||
+                              _tappedPoint != null) ...[
+                            const SizedBox(height: 8),
+                            if (showPhoneRoutePreview)
+                              _buildPhoneRoutePreview(isDark)
+                            else
+                              _buildTappedLocationBar(isDark),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
+
+                // Desktop scale is anchored beside the vertical control dock.
+                if (!useAndroidPhoneMap)
+                  Positioned(
+                    right: 76,
+                    bottom: 36,
+                    child: SafeArea(
+                      child: MapScaleBar(
+                        controller: _mapController,
+                        isDark: isDark,
+                      ),
+                    ),
+                  ),
 
                 // Map key popover (defect shapes/colors & status explanation)
-                if (_isLegendOpen)
+                if (_isLegendOpen && !useAndroidPhoneMap)
                   Positioned(
                     right: 76,
                     bottom: 84,
@@ -10831,6 +10780,8 @@ class MapScreenState extends State<MapScreen>
   }
 
   Widget _buildCompactRouteBottomDrawer({
+    required bool landscape,
+    required bool expanded,
     required bool isDark,
     required String distStr,
     required String totalEtaStr,
@@ -10844,14 +10795,22 @@ class MapScreenState extends State<MapScreen>
         : '${distStr.isNotEmpty ? distStr : '0 m'} · ${totalEtaStr.isNotEmpty ? totalEtaStr : '-- min'} · '
               '${activePotholeCount == 0 ? 'No reported potholes' : '$activePotholeCount reported pothole${activePotholeCount == 1 ? '' : 's'}'}';
 
+    void setExpanded(bool value) {
+      if (landscape) {
+        _isLandscapeRouteDrawerExpanded = value;
+      } else {
+        _isCompactRouteDrawerExpanded = value;
+      }
+    }
+
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.escape): () {
           setState(() {
             if (_suggestions.isNotEmpty) {
               _suggestions = [];
-            } else if (_isCompactRouteDrawerExpanded) {
-              _isCompactRouteDrawerExpanded = false;
+            } else if (expanded) {
+              setExpanded(false);
             } else {
               _isRoutePlanningMode = false;
             }
@@ -10859,6 +10818,7 @@ class MapScreenState extends State<MapScreen>
         },
       },
       child: Material(
+        key: landscape ? const ValueKey('android-landscape-route-sheet') : null,
         color: surface,
         elevation: 6,
         borderRadius: BorderRadius.circular(16),
@@ -10875,77 +10835,80 @@ class MapScreenState extends State<MapScreen>
                   border: Border.all(color: border),
                 ),
                 constraints: BoxConstraints(
-                  maxWidth: isPhoneLandscape
+                  maxWidth: isPhoneLandscape && !landscape
                       ? math.min(360.0, size.width * 0.48)
                       : double.infinity,
-                  maxHeight: isPhoneLandscape
-                      ? (_isCompactRouteDrawerExpanded
+                  maxHeight: landscape
+                      ? double.infinity
+                      : isPhoneLandscape
+                      ? (expanded
                             ? (size.height * 0.46).clamp(140.0, 220.0)
                             : 52.0)
-                      : (_isCompactRouteDrawerExpanded
+                      : (expanded
                             ? (size.height * 0.58).clamp(240.0, 520.0)
                             : 64.0),
                 ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              InkWell(
-                onTap: () => setState(
-                  () => _isCompactRouteDrawerExpanded =
-                      !_isCompactRouteDrawerExpanded,
-                ),
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(16),
-                ),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 8,
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.directions_rounded,
-                          size: 18,
-                          color: WebDesign.brand(isDark),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            headline,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: AppDesign.textPrimary(isDark),
-                            ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    InkWell(
+                      onTap: () {
+                        if (landscape && expanded) {
+                          FocusScope.of(context).unfocus();
+                        }
+                        setState(() => setExpanded(!expanded));
+                      },
+                      borderRadius: const BorderRadius.vertical(
+                        top: Radius.circular(16),
+                      ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.directions_rounded,
+                                size: 18,
+                                color: WebDesign.brand(isDark),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  headline,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppDesign.textPrimary(isDark),
+                                  ),
+                                ),
+                              ),
+                              Semantics(
+                                button: true,
+                                label: expanded
+                                    ? 'Collapse route sheet'
+                                    : 'Expand route sheet',
+                                child: Icon(
+                                  expanded
+                                      ? Icons.keyboard_arrow_down_rounded
+                                      : Icons.keyboard_arrow_up_rounded,
+                                  color: AppDesign.textSecondary(isDark),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        Semantics(
-                          button: true,
-                          label: _isCompactRouteDrawerExpanded
-                              ? 'Collapse route sheet'
-                              : 'Expand route sheet',
-                          child: Icon(
-                            _isCompactRouteDrawerExpanded
-                                ? Icons.keyboard_arrow_down_rounded
-                                : Icons.keyboard_arrow_up_rounded,
-                            color: AppDesign.textSecondary(isDark),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
+                    if (expanded) Expanded(child: routePlannerWidget),
+                  ],
                 ),
               ),
-              if (_isCompactRouteDrawerExpanded)
-                Expanded(child: routePlannerWidget),
-            ],
-          ),
-        ),
             );
           },
         ),
@@ -10954,6 +10917,7 @@ class MapScreenState extends State<MapScreen>
   }
 
   Widget _buildRoutePlanningContent({
+    required bool scrollAll,
     required bool isDark,
     required bool isClearAhead,
     required String distStr,
@@ -10964,6 +10928,508 @@ class MapScreenState extends State<MapScreen>
     final Color textColor = AppDesign.textPrimary(isDark);
     final Color subtextColor = AppDesign.textSecondary(isDark);
     const Color brandBlue = Color(0xFF2563EB);
+
+    final controls = <Widget>[
+      // ── Top Travel Mode Row ──
+      Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+        child: Row(
+          children: [
+            if (!scrollAll)
+              Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: brandBlue,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.directions_rounded,
+                  color: Colors.white,
+                  size: 19,
+                ),
+              ),
+            if (!scrollAll) const SizedBox(width: 8),
+            Expanded(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  _buildModeIconButton(
+                    icon: Icons.directions_car_rounded,
+                    mode: OsrmTravelMode.car,
+                    label: 'Driving',
+                    isDark: isDark,
+                  ),
+                  _buildModeIconButton(
+                    icon: Icons.directions_bike_rounded,
+                    mode: OsrmTravelMode.bike,
+                    label: 'Bicycle',
+                    isDark: isDark,
+                  ),
+                  _buildModeIconButton(
+                    icon: Icons.directions_walk_rounded,
+                    mode: OsrmTravelMode.foot,
+                    label: 'Walking',
+                    isDark: isDark,
+                  ),
+                ],
+              ),
+            ),
+            if (!scrollAll)
+              IconButton(
+                icon: Icon(
+                  Icons.chevron_left_rounded,
+                  color: subtextColor,
+                  size: 22,
+                ),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+                tooltip: 'Collapse directions panel',
+                onPressed: () {
+                  setState(() {
+                    _isSidePanelCollapsed = true;
+                  });
+                },
+              ),
+            IconButton(
+              icon: Icon(Icons.close_rounded, color: subtextColor, size: 20),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+              tooltip: 'Close directions',
+              onPressed: () {
+                setState(() {
+                  _isLandscapeRouteDrawerExpanded = null;
+                  _isRoutePlanningMode = false;
+                  _showTurnByTurnSheet = false;
+                  _suggestions = [];
+                  _isEditingOrigin = false;
+                });
+              },
+            ),
+          ],
+        ),
+      ),
+      Divider(height: 1, thickness: 1, color: cardBorder),
+
+      // ── Origin & Destination Inputs with Swap & "Use current location" ──
+      Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 12,
+                      height: 12,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: isDark
+                              ? Colors.white70
+                              : const Color(0xFF64748B),
+                          width: 2.2,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Container(
+                      width: 2.5,
+                      height: 2.5,
+                      decoration: BoxDecoration(
+                        color: subtextColor.withValues(alpha: 0.6),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Container(
+                      width: 2.5,
+                      height: 2.5,
+                      decoration: BoxDecoration(
+                        color: subtextColor.withValues(alpha: 0.6),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Container(
+                      width: 2.5,
+                      height: 2.5,
+                      decoration: BoxDecoration(
+                        color: subtextColor.withValues(alpha: 0.6),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    const Icon(
+                      Icons.place_rounded,
+                      color: Color(0xFFEF4444),
+                      size: 16,
+                    ),
+                  ],
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // Starting Point Input
+                      Container(
+                        constraints: const BoxConstraints(minHeight: 40),
+                        decoration: BoxDecoration(
+                          color: Colors.transparent,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: _isEditingOrigin
+                                ? brandBlue
+                                : (isDark
+                                      ? const Color(0xFF475569)
+                                      : const Color(0xFFCBD5E1)),
+                            width: _isEditingOrigin ? 1.8 : 1.2,
+                          ),
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _originController,
+                                focusNode: _originFocusNode,
+                                style: TextStyle(
+                                  fontSize: 13.0,
+                                  color: textColor,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                decoration: InputDecoration(
+                                  hintText:
+                                      "Choose starting point, or click on the map",
+                                  hintStyle: TextStyle(
+                                    color: subtextColor,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.normal,
+                                  ),
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  filled: false,
+                                  isDense: true,
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    vertical: 8,
+                                  ),
+                                ),
+                                onTap: () =>
+                                    setState(() => _isEditingOrigin = true),
+                                onChanged: (val) {
+                                  setState(() => _isEditingOrigin = true);
+                                  _originTextDirty = true;
+                                  _onSearchChanged(val);
+                                },
+                                onSubmitted: (_) {
+                                  if (_originController.text.isNotEmpty) {
+                                    if (_searchController.text.isNotEmpty) {
+                                      _searchAndRoute();
+                                    } else {
+                                      _destinationFocusNode.requestFocus();
+                                    }
+                                  }
+                                },
+                              ),
+                            ),
+                            if (_originController.text.isNotEmpty)
+                              IconButton(
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                icon: Icon(
+                                  Icons.clear_rounded,
+                                  size: 15,
+                                  color: subtextColor,
+                                ),
+                                tooltip: 'Clear starting point',
+                                onPressed: () {
+                                  _stopRouteSimulation();
+                                  setState(() {
+                                    _originController.clear();
+                                    _customOrigin = null;
+                                    _originTextDirty = false;
+                                    _suggestions = [];
+                                    _resetRoutePlannerState(
+                                      clearDestination: false,
+                                    );
+                                    _isEditingOrigin = true;
+                                  });
+                                  _originFocusNode.requestFocus();
+                                },
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      // Destination Input
+                      Container(
+                        constraints: const BoxConstraints(minHeight: 40),
+                        decoration: BoxDecoration(
+                          color: Colors.transparent,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: !_isEditingOrigin
+                                ? brandBlue
+                                : (isDark
+                                      ? const Color(0xFF475569)
+                                      : const Color(0xFFCBD5E1)),
+                            width: !_isEditingOrigin ? 1.8 : 1.2,
+                          ),
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _searchController,
+                                focusNode: _destinationFocusNode,
+                                style: TextStyle(
+                                  fontSize: 13.0,
+                                  color: textColor,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                decoration: InputDecoration(
+                                  hintText: "Choose destination...",
+                                  hintStyle: TextStyle(
+                                    color: subtextColor,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.normal,
+                                  ),
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  filled: false,
+                                  isDense: true,
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    vertical: 8,
+                                  ),
+                                ),
+                                onTap: () =>
+                                    setState(() => _isEditingOrigin = false),
+                                onChanged: (val) {
+                                  setState(() => _isEditingOrigin = false);
+                                  _destinationTextDirty = true;
+                                  _onSearchChanged(val);
+                                },
+                                onSubmitted: (val) {
+                                  if (val.isNotEmpty) _searchAndRoute();
+                                },
+                              ),
+                            ),
+                            if (_searchController.text.isNotEmpty)
+                              IconButton(
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                icon: Icon(
+                                  Icons.clear_rounded,
+                                  size: 15,
+                                  color: subtextColor,
+                                ),
+                                tooltip: 'Clear destination',
+                                onPressed: () {
+                                  _stopRouteSimulation();
+                                  setState(() {
+                                    _searchRevision++;
+                                    _debounceTimer?.cancel();
+                                    _searchController.clear();
+                                    _destinationTextDirty = false;
+                                    _suggestions = [];
+                                    _resetRoutePlannerState();
+                                    _isEditingOrigin = false;
+                                  });
+                                },
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  icon: Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: Colors.transparent,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: isDark
+                            ? const Color(0xFF475569)
+                            : const Color(0xFFCBD5E1),
+                        width: 1.2,
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.swap_vert_rounded,
+                      color: brandBlue,
+                      size: 20,
+                    ),
+                  ),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 44,
+                    minHeight: 44,
+                  ),
+                  tooltip: 'Reverse starting point and destination',
+                  onPressed: _swapOriginDestination,
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Semantics(
+                button: true,
+                label: 'Use current location as starting point',
+                child: TextButton.icon(
+                  onPressed: () => unawaited(_useCurrentLocationForOrigin()),
+                  icon: const Icon(Icons.my_location_rounded, size: 16),
+                  label: const Text('Use current location'),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 38),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    foregroundColor: brandBlue,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+
+      if (_isRouting) ...[
+        const LinearProgressIndicator(minHeight: 2),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          child: Text(
+            'Finding road routes and checking reported potholes...',
+            style: TextStyle(fontSize: 12, color: subtextColor),
+          ),
+        ),
+      ],
+
+      if (_isPermissionDenied || _isLocationDisabled)
+        Container(
+          margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+            ),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.location_off_rounded,
+                size: 16,
+                color: Color(0xFFB45309),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _isPermissionDenied
+                      ? 'Location permission is blocked. Enter a starting point or tap the map.'
+                      : 'GPS is off. Enter a starting point or enable location.',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: isDark
+                        ? const Color(0xFFFDE68A)
+                        : const Color(0xFF92400E),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+
+      if (_routeErrorMessage != null)
+        Container(
+          margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: const Color(0xFFEF4444).withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: const Color(0xFFEF4444).withValues(alpha: 0.45),
+            ),
+          ),
+          child: Row(
+            children: [
+              const Icon(
+                Icons.error_outline_rounded,
+                size: 16,
+                color: Color(0xFFB91C1C),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _routeErrorMessage!,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: isDark
+                        ? const Color(0xFFFCA5A5)
+                        : const Color(0xFF991B1B),
+                  ),
+                ),
+              ),
+              if (_destination != null)
+                TextButton(
+                  onPressed: () => unawaited(_calculateRoute(_destination!)),
+                  child: const Text('Retry'),
+                ),
+            ],
+          ),
+        ),
+
+      Divider(height: 1, thickness: 1, color: cardBorder),
+    ];
+    final body = _suggestions.isNotEmpty
+        ? _buildSuggestionsListInPlanner(isDark)
+        : (_routePoints.isNotEmpty
+              ? (_showTurnByTurnSheet && _routeSteps.isNotEmpty
+                    ? _buildTurnByTurnInPlanner(
+                        isDark: isDark,
+                        distStr: distStr,
+                        durStr: totalEtaStr,
+                      )
+                    : _buildRouteSummaryInPlanner(
+                        isDark: isDark,
+                        isClearAhead: isClearAhead,
+                        distStr: distStr,
+                        totalEtaStr: totalEtaStr,
+                        activePotholeCount: activePotholeCount,
+                      ))
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (_destination == null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 4),
+                        child: Text(
+                          'Enter a destination or tap the map to view route pothole counts.',
+                          style: TextStyle(fontSize: 12, color: subtextColor),
+                        ),
+                      ),
+                    _buildHistoryAndPresetsInPlanner(isDark),
+                  ],
+                ));
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
@@ -10986,556 +11452,16 @@ class MapScreenState extends State<MapScreen>
             780.0,
           ),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // ── Top Travel Mode Row ──
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-              child: Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(7),
-                    decoration: BoxDecoration(
-                      color: brandBlue,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(
-                      Icons.directions_rounded,
-                      color: Colors.white,
-                      size: 19,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        _buildModeIconButton(
-                          icon: Icons.directions_car_rounded,
-                          mode: OsrmTravelMode.car,
-                          label: 'Driving',
-                          isDark: isDark,
-                        ),
-                        _buildModeIconButton(
-                          icon: Icons.directions_bike_rounded,
-                          mode: OsrmTravelMode.bike,
-                          label: 'Bicycle',
-                          isDark: isDark,
-                        ),
-                        _buildModeIconButton(
-                          icon: Icons.directions_walk_rounded,
-                          mode: OsrmTravelMode.foot,
-                          label: 'Walking',
-                          isDark: isDark,
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.chevron_left_rounded,
-                      color: subtextColor,
-                      size: 22,
-                    ),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 40,
-                      minHeight: 40,
-                    ),
-                    tooltip: 'Collapse directions panel',
-                    onPressed: () {
-                      setState(() {
-                        _isSidePanelCollapsed = true;
-                      });
-                    },
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.close_rounded,
-                      color: subtextColor,
-                      size: 20,
-                    ),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 40,
-                      minHeight: 40,
-                    ),
-                    tooltip: 'Close directions',
-                    onPressed: () {
-                      setState(() {
-                        _isRoutePlanningMode = false;
-                        _showTurnByTurnSheet = false;
-                        _suggestions = [];
-                        _isEditingOrigin = false;
-                      });
-                    },
-                  ),
-                ],
-              ),
-            ),
-            Divider(height: 1, thickness: 1, color: cardBorder),
-
-            // ── Origin & Destination Inputs with Swap & "Use current location" ──
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        child: scrollAll
+            ? ListView(padding: EdgeInsets.zero, children: [...controls, body])
+            : Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 12,
-                            height: 12,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: isDark
-                                    ? Colors.white70
-                                    : const Color(0xFF64748B),
-                                width: 2.2,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Container(
-                            width: 2.5,
-                            height: 2.5,
-                            decoration: BoxDecoration(
-                              color: subtextColor.withValues(alpha: 0.6),
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Container(
-                            width: 2.5,
-                            height: 2.5,
-                            decoration: BoxDecoration(
-                              color: subtextColor.withValues(alpha: 0.6),
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Container(
-                            width: 2.5,
-                            height: 2.5,
-                            decoration: BoxDecoration(
-                              color: subtextColor.withValues(alpha: 0.6),
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          const Icon(
-                            Icons.place_rounded,
-                            color: Color(0xFFEF4444),
-                            size: 16,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            // Starting Point Input
-                            Container(
-                              constraints: const BoxConstraints(minHeight: 40),
-                              decoration: BoxDecoration(
-                                color: Colors.transparent,
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: _isEditingOrigin
-                                      ? brandBlue
-                                      : (isDark
-                                            ? const Color(0xFF475569)
-                                            : const Color(0xFFCBD5E1)),
-                                  width: _isEditingOrigin ? 1.8 : 1.2,
-                                ),
-                              ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: TextField(
-                                      controller: _originController,
-                                      focusNode: _originFocusNode,
-                                      style: TextStyle(
-                                        fontSize: 13.0,
-                                        color: textColor,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                      decoration: InputDecoration(
-                                        hintText:
-                                            "Choose starting point, or click on the map",
-                                        hintStyle: TextStyle(
-                                          color: subtextColor,
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.normal,
-                                        ),
-                                        border: InputBorder.none,
-                                        enabledBorder: InputBorder.none,
-                                        focusedBorder: InputBorder.none,
-                                        filled: false,
-                                        isDense: true,
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                              vertical: 8,
-                                            ),
-                                      ),
-                                      onTap: () => setState(
-                                        () => _isEditingOrigin = true,
-                                      ),
-                                      onChanged: (val) {
-                                        setState(() => _isEditingOrigin = true);
-                                        _originTextDirty = true;
-                                        _onSearchChanged(val);
-                                      },
-                                      onSubmitted: (_) {
-                                        if (_originController.text.isNotEmpty) {
-                                          if (_searchController
-                                              .text
-                                              .isNotEmpty) {
-                                            _searchAndRoute();
-                                          } else {
-                                            _destinationFocusNode
-                                                .requestFocus();
-                                          }
-                                        }
-                                      },
-                                    ),
-                                  ),
-                                  if (_originController.text.isNotEmpty)
-                                    IconButton(
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(
-                                        minWidth: 32,
-                                        minHeight: 32,
-                                      ),
-                                      icon: Icon(
-                                        Icons.clear_rounded,
-                                        size: 15,
-                                        color: subtextColor,
-                                      ),
-                                      tooltip: 'Clear starting point',
-                                      onPressed: () {
-                                        _stopRouteSimulation();
-                                        setState(() {
-                                          _originController.clear();
-                                          _customOrigin = null;
-                                          _originTextDirty = false;
-                                          _suggestions = [];
-                                          _resetRoutePlannerState(
-                                            clearDestination: false,
-                                          );
-                                          _isEditingOrigin = true;
-                                        });
-                                        _originFocusNode.requestFocus();
-                                      },
-                                    ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            // Destination Input
-                            Container(
-                              constraints: const BoxConstraints(minHeight: 40),
-                              decoration: BoxDecoration(
-                                color: Colors.transparent,
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: !_isEditingOrigin
-                                      ? brandBlue
-                                      : (isDark
-                                            ? const Color(0xFF475569)
-                                            : const Color(0xFFCBD5E1)),
-                                  width: !_isEditingOrigin ? 1.8 : 1.2,
-                                ),
-                              ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: TextField(
-                                      controller: _searchController,
-                                      focusNode: _destinationFocusNode,
-                                      style: TextStyle(
-                                        fontSize: 13.0,
-                                        color: textColor,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                      decoration: InputDecoration(
-                                        hintText: "Choose destination...",
-                                        hintStyle: TextStyle(
-                                          color: subtextColor,
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.normal,
-                                        ),
-                                        border: InputBorder.none,
-                                        enabledBorder: InputBorder.none,
-                                        focusedBorder: InputBorder.none,
-                                        filled: false,
-                                        isDense: true,
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                              vertical: 8,
-                                            ),
-                                      ),
-                                      onTap: () => setState(
-                                        () => _isEditingOrigin = false,
-                                      ),
-                                      onChanged: (val) {
-                                        setState(
-                                          () => _isEditingOrigin = false,
-                                        );
-                                        _destinationTextDirty = true;
-                                        _onSearchChanged(val);
-                                      },
-                                      onSubmitted: (val) {
-                                        if (val.isNotEmpty) _searchAndRoute();
-                                      },
-                                    ),
-                                  ),
-                                  if (_searchController.text.isNotEmpty)
-                                    IconButton(
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(
-                                        minWidth: 32,
-                                        minHeight: 32,
-                                      ),
-                                      icon: Icon(
-                                        Icons.clear_rounded,
-                                        size: 15,
-                                        color: subtextColor,
-                                      ),
-                                      tooltip: 'Clear destination',
-                                      onPressed: () {
-                                        _stopRouteSimulation();
-                                        setState(() {
-                                          _searchRevision++;
-                                          _debounceTimer?.cancel();
-                                          _searchController.clear();
-                                          _destinationTextDirty = false;
-                                          _suggestions = [];
-                                          _resetRoutePlannerState();
-                                          _isEditingOrigin = false;
-                                        });
-                                      },
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      IconButton(
-                        icon: Container(
-                          padding: const EdgeInsets.all(6),
-                          decoration: BoxDecoration(
-                            color: Colors.transparent,
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: isDark
-                                  ? const Color(0xFF475569)
-                                  : const Color(0xFFCBD5E1),
-                              width: 1.2,
-                            ),
-                          ),
-                          child: const Icon(
-                            Icons.swap_vert_rounded,
-                            color: brandBlue,
-                            size: 20,
-                          ),
-                        ),
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 44,
-                          minHeight: 44,
-                        ),
-                        tooltip: 'Reverse starting point and destination',
-                        onPressed: _swapOriginDestination,
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Semantics(
-                      button: true,
-                      label: 'Use current location as starting point',
-                      child: TextButton.icon(
-                        onPressed: () =>
-                            unawaited(_useCurrentLocationForOrigin()),
-                        icon: const Icon(Icons.my_location_rounded, size: 16),
-                        label: const Text('Use current location'),
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(0, 38),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          foregroundColor: brandBlue,
-                        ),
-                      ),
-                    ),
-                  ),
+                  ...controls,
+                  Flexible(child: SingleChildScrollView(child: body)),
                 ],
               ),
-            ),
-
-            if (_isRouting) ...[
-              const LinearProgressIndicator(minHeight: 2),
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 6,
-                ),
-                child: Text(
-                  'Finding road routes and checking reported potholes...',
-                  style: TextStyle(fontSize: 12, color: subtextColor),
-                ),
-              ),
-            ],
-
-            if (_isPermissionDenied || _isLocationDisabled)
-              Container(
-                margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.location_off_rounded,
-                      size: 16,
-                      color: Color(0xFFB45309),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _isPermissionDenied
-                            ? 'Location permission is blocked. Enter a starting point or tap the map.'
-                            : 'GPS is off. Enter a starting point or enable location.',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: isDark
-                              ? const Color(0xFFFDE68A)
-                              : const Color(0xFF92400E),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-            if (_routeErrorMessage != null)
-              Container(
-                margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFEF4444).withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: const Color(0xFFEF4444).withValues(alpha: 0.45),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.error_outline_rounded,
-                      size: 16,
-                      color: Color(0xFFB91C1C),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _routeErrorMessage!,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: isDark
-                              ? const Color(0xFFFCA5A5)
-                              : const Color(0xFF991B1B),
-                        ),
-                      ),
-                    ),
-                    if (_destination != null)
-                      TextButton(
-                        onPressed: () =>
-                            unawaited(_calculateRoute(_destination!)),
-                        child: const Text('Retry'),
-                      ),
-                  ],
-                ),
-              ),
-
-            Divider(height: 1, thickness: 1, color: cardBorder),
-
-            // ── Scrollable Body: Route Summary OR Suggestions OR History & Presets OR Turn-by-Turn Steps ──
-            Flexible(
-              child: SingleChildScrollView(
-                child: _suggestions.isNotEmpty
-                    ? _buildSuggestionsListInPlanner(isDark)
-                    : (_routePoints.isNotEmpty
-                          ? (_showTurnByTurnSheet && _routeSteps.isNotEmpty
-                                ? _buildTurnByTurnInPlanner(
-                                    isDark: isDark,
-                                    distStr: distStr,
-                                    durStr: totalEtaStr,
-                                  )
-                                : _buildRouteSummaryInPlanner(
-                                    isDark: isDark,
-                                    isClearAhead: isClearAhead,
-                                    distStr: distStr,
-                                    totalEtaStr: totalEtaStr,
-                                    activePotholeCount: activePotholeCount,
-                                  ))
-                          : Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (_destination == null)
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      14,
-                                      12,
-                                      14,
-                                      4,
-                                    ),
-                                    child: Text(
-                                      'Enter a destination or tap the map to view route pothole counts.',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: subtextColor,
-                                      ),
-                                    ),
-                                  ),
-                                _buildHistoryAndPresetsInPlanner(isDark),
-                              ],
-                            )),
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -11555,6 +11481,8 @@ class MapScreenState extends State<MapScreen>
     String? originLabel,
     String? destinationLabel,
     bool showP2pPill = false,
+    bool showRoutePlanner = true,
+    bool fitCamera = false,
   }) async {
     _customOrigin = customOrigin;
     if (originLabel != null) {
@@ -11564,7 +11492,7 @@ class MapScreenState extends State<MapScreen>
     if (destinationLabel != null) {
       _searchController.text = destinationLabel;
     }
-    _isRoutePlanningMode = true;
+    _isRoutePlanningMode = showRoutePlanner;
     _isP2pPillVisible = showP2pPill;
     if (showP2pPill) {
       _p2pName = destinationLabel ?? 'Destination';
@@ -11575,7 +11503,7 @@ class MapScreenState extends State<MapScreen>
       distances,
       destination,
       stepsByRoute: stepsByRoute,
-      fitCamera: false,
+      fitCamera: fitCamera,
     );
   }
 

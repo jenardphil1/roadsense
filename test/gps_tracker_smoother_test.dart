@@ -178,6 +178,188 @@ void main() {
       );
     });
 
+    const home = LatLng(14.85, 120.95);
+    GpsFixSample sample(
+      int seconds,
+      LatLng point, {
+      double speed = 0,
+      double accuracy = 8,
+    }) => GpsFixSample(
+      position: point,
+      timestamp: baseTime.add(Duration(seconds: seconds)),
+      speedMps: speed,
+      accuracyMeters: accuracy,
+    );
+
+    test(
+      'parked marker stays anchored through scatter, stalls and one bad fix',
+      () {
+        final tracker = GpsTrackerSmoother();
+        tracker.ingestFix(sample(0, home));
+        for (var i = 1; i <= 120; i++) {
+          final point = i == 50
+              ? moveNorth(home, 42)
+              : moveEast(
+                  moveNorth(home, (i % 9 - 4).toDouble()),
+                  i.isOdd ? -7 : 6,
+                );
+          final fix = sample(i == 120 ? 150 : i, point, speed: i % 3 * .45);
+          tracker.ingestFix(fix);
+          expect(tracker.filteredPosition, home, reason: 'fix $i');
+          final frame = tracker.advanceFrame(
+            now: fix.timestamp,
+            dtSeconds: 1 / 60,
+          );
+          expect(frame.position, home);
+          expect(frame.isSettled, isTrue);
+        }
+      },
+    );
+
+    test(
+      'ignores coarse first fixes, duplicate timestamps and stale jumps',
+      () {
+        final tracker = GpsTrackerSmoother();
+        expect(
+          tracker.ingestFix(sample(0, home, accuracy: 180)).accepted,
+          isFalse,
+        );
+        expect(tracker.ingestFix(sample(1, home)).accepted, isTrue);
+        expect(
+          tracker.ingestFix(sample(1, moveNorth(home, 20), speed: 16)).accepted,
+          isFalse,
+        );
+        expect(
+          tracker
+              .ingestFix(sample(15, moveNorth(home, 80), accuracy: 130))
+              .accepted,
+          isFalse,
+        );
+        expect(tracker.filteredPosition, home);
+        expect(
+          tracker.ingestFix(sample(16, moveEast(home, 4))).filteredPosition,
+          home,
+        );
+      },
+    );
+
+    test('leaves a stop for walking even when speed is unavailable', () {
+      for (final speed in [1.4, -1.0, 0.0]) {
+        final tracker = GpsTrackerSmoother();
+        tracker.ingestFix(sample(0, home, accuracy: 4));
+        for (var i = 1; i <= 15; i++) {
+          tracker.ingestFix(
+            sample(i, moveNorth(home, i * 1.4), speed: speed, accuracy: 4),
+          );
+        }
+        final progress = GpsTrackerSmoother.distanceMeters(
+          home,
+          tracker.filteredPosition!,
+        );
+        expect(progress, inInclusiveRange(15, 24), reason: 'speed $speed');
+      }
+    });
+
+    test('tracks a drive without a speed sensor and stops again', () {
+      for (final speed in [-1.0, 0.0]) {
+        final tracker = GpsTrackerSmoother();
+        tracker.ingestFix(sample(0, home, accuracy: 5));
+        for (var i = 1; i <= 10; i++) {
+          final point = moveNorth(home, i * 16);
+          final result = tracker.ingestFix(
+            sample(i, point, speed: speed, accuracy: 5),
+          );
+          if (i == 1) {
+            expect(result.accepted, isFalse, reason: 'confirm first movement');
+          } else {
+            expect(result.accepted, isTrue, reason: 'fix $i');
+            expect(result.speedMps, closeTo(16, 1));
+            expect(
+              GpsTrackerSmoother.distanceMeters(
+                point,
+                result.filteredPosition!,
+              ),
+              lessThan(2),
+            );
+          }
+        }
+        final stop = tracker.ingestFix(
+          sample(11, moveNorth(home, 161), speed: speed, accuracy: 5),
+        );
+        expect(stop.speedMps, 0);
+      }
+    });
+
+    test('unconfirmed speed and weak fixes cannot move a parked phone', () {
+      final tracker = GpsTrackerSmoother();
+      tracker.ingestFix(sample(0, home, accuracy: 6));
+      tracker.ingestFix(sample(1, moveNorth(home, 4), speed: 4, accuracy: 6));
+      expect(tracker.filteredPosition, home);
+      expect(tracker.speedMps, 0);
+      for (var i = 2; i < 6; i++) {
+        tracker.ingestFix(sample(i, moveNorth(home, 35), accuracy: 45));
+        expect(tracker.filteredPosition, home, reason: 'fix $i');
+      }
+    });
+
+    test('an explicit stop halts dead reckoning after a moving fix', () {
+      final tracker = GpsTrackerSmoother();
+      tracker.ingestFix(
+        GpsFixSample(
+          position: home,
+          timestamp: baseTime,
+          accuracyMeters: 5,
+          speedMps: 16,
+          headingDeg: 0,
+        ),
+      );
+      final stop = tracker.ingestFix(
+        sample(1, moveNorth(home, 12), accuracy: 5),
+      );
+      expect(stop.speedMps, 0);
+      final frame = tracker.advanceFrame(
+        now: baseTime.add(const Duration(milliseconds: 1800)),
+        dtSeconds: 1 / 60,
+      );
+      expect(
+        frame.position!.latitude,
+        lessThanOrEqualTo(stop.filteredPosition!.latitude),
+      );
+    });
+
+    test(
+      'a better stationary lock corrects an uncertain starting position',
+      () {
+        final tracker = GpsTrackerSmoother();
+        tracker.ingestFix(sample(0, moveEast(home, 23), accuracy: 44));
+        final result = tracker.ingestFix(sample(1, home, accuracy: 4));
+        expect(
+          GpsTrackerSmoother.distanceMeters(home, result.filteredPosition!),
+          lessThan(2),
+        );
+        expect(result.speedMps, 0);
+      },
+    );
+
+    test('rejects an isolated sideways spike at city driving speed', () {
+      final tracker = GpsTrackerSmoother();
+      tracker.ingestFix(sample(0, home, speed: 6, accuracy: 5));
+      expect(
+        tracker
+            .ingestFix(sample(1, moveEast(home, 45), speed: 6, accuracy: 5))
+            .accepted,
+        isFalse,
+      );
+      final recovered = tracker.ingestFix(
+        sample(2, moveNorth(home, 12), speed: 6, accuracy: 5),
+      );
+      expect(recovered.accepted, isTrue);
+      expect(
+        recovered.filteredPosition!.longitude,
+        closeTo(home.longitude, .000001),
+      );
+    });
+
     test('stationary deadband suppresses GPS drift jitter and settles ticker', () {
       final smoother = GpsTrackerSmoother();
       const origin = LatLng(14.8500, 120.9500);

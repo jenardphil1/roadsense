@@ -442,6 +442,8 @@ void main() {
         );
         expect(find.text('Directions here'), findsNothing);
         expect(find.text('Center map'), findsOneWidget);
+        expect(find.text('Target response'), findsOneWidget);
+        expect(find.text(pendingOwned.responseTime), findsOneWidget);
         expect(
           find.text(
             'Confidence reflects how certain the detector is about the defect class.',

@@ -1,71 +1,258 @@
 {
-  "system": "DPWH Road Distress Detection System",
-  "input_size": [
-    608,
-    608
+  "model_version": "DPWH_v7_HighRes832_YOLOv8s_HighPrecisionRecall",
+  "architecture": "YOLOv8s",
+  "imgsz": 832,
+  "nc": 4,
+  "names": {
+    "0": "Pothole (DPWH Code 01)",
+    "1": "Alligator crack (DPWH Code 02)",
+    "2": "Longitudinal crack (DPWH Code 12)",
+    "3": "Transverse crack (DPWH Code 12)"
+  },
+  "short_names": [
+    "Pothole",
+    "Alligator",
+    "Longitudinal",
+    "Transverse"
   ],
-  "confidence_threshold": 0.25,
-  "iou_threshold": 0.45,
-  "classes": [
+  "recommended_conf_threshold": 0.3,
+  "test_metrics_full_v6": [
     {
-      "class_id": 0,
-      "class_name": "Bowl-shaped depression / Pothole",
-      "dpwh_code": "Code 01",
-      "response_time": "3 Days",
-      "corrective_measure": "Bituminous premix (hot) or penetration patching.",
-      "unit": "sq.m.",
-      "model_status": "trained"
+      "Class_ID": "ALL",
+      "Class_Name": "All 4 DPWH Classes",
+      "Images": 679,
+      "GT_Instances": 1259,
+      "Precision": 0.862979,
+      "Recall": 0.789092,
+      "F1": 0.824383,
+      "mAP50": 0.852174,
+      "mAP50_95": 0.590025
     },
     {
-      "class_id": 1,
-      "class_name": "Alligator crack",
-      "dpwh_code": "Code 02",
-      "response_time": "3 Days",
-      "corrective_measure": "Bituminous premix (hot) or penetration patching of affected area.",
-      "unit": "sq.m.",
-      "model_status": "trained"
+      "Class_ID": 0,
+      "Class_Name": "Pothole (DPWH Code 01)",
+      "Images": 196,
+      "GT_Instances": 508,
+      "Precision": 0.859636,
+      "Recall": 0.716535,
+      "F1": 0.78159,
+      "mAP50": 0.81395,
+      "mAP50_95": 0.554079
     },
     {
-      "class_id": 2,
-      "class_name": "Depression (not trained)",
-      "dpwh_code": "Code 05",
-      "response_time": "30 Days",
-      "corrective_measure": "Re-blocking / replacement including base correction.",
-      "unit": "sq.m.",
-      "model_status": "not_trained",
-      "warning": "This class was not represented in the test ground truth. Do not treat model predictions for this class as validated."
+      "Class_ID": 1,
+      "Class_Name": "Alligator crack (DPWH Code 02)",
+      "Images": 168,
+      "GT_Instances": 186,
+      "Precision": 0.876227,
+      "Recall": 0.865591,
+      "F1": 0.870877,
+      "mAP50": 0.91701,
+      "mAP50_95": 0.670045
     },
     {
-      "class_id": 3,
-      "class_name": "Longitudinal crack",
-      "dpwh_code": "Code 12",
-      "response_time": "Routine maintenance / sealing",
-      "corrective_measure": "Crack sealing with elastomeric sealant.",
-      "unit": "l.m.",
-      "model_status": "trained"
+      "Class_ID": 2,
+      "Class_Name": "Longitudinal crack (DPWH Code 12)",
+      "Images": 211,
+      "GT_Instances": 294,
+      "Precision": 0.859128,
+      "Recall": 0.788265,
+      "F1": 0.822173,
+      "mAP50": 0.819785,
+      "mAP50_95": 0.544442
     },
     {
-      "class_id": 4,
-      "class_name": "Transverse crack",
-      "dpwh_code": "Code 12",
-      "response_time": "Routine maintenance / sealing",
-      "corrective_measure": "Crack sealing with elastomeric sealant.",
-      "unit": "l.m.",
-      "model_status": "trained"
+      "Class_ID": 3,
+      "Class_Name": "Transverse crack (DPWH Code 12)",
+      "Images": 211,
+      "GT_Instances": 271,
+      "Precision": 0.856923,
+      "Recall": 0.785978,
+      "F1": 0.819919,
+      "mAP50": 0.85795,
+      "mAP50_95": 0.591535
     }
   ],
-  "model_id": "dpwh-v2-optimized",
-  "supported_class_ids": [
-    0,
-    1,
-    3,
-    4
+  "test_metrics_exact_v3_split": [
+    {
+      "Class_ID": "ALL",
+      "Class_Name": "All 4 DPWH Classes",
+      "Images": 407,
+      "GT_Instances": 883,
+      "Precision": 0.83996,
+      "Recall": 0.715017,
+      "F1": 0.772469,
+      "mAP50": 0.797894,
+      "mAP50_95": 0.524909
+    },
+    {
+      "Class_ID": 0,
+      "Class_Name": "Pothole (DPWH Code 01)",
+      "Images": 131,
+      "GT_Instances": 362,
+      "Precision": 0.834219,
+      "Recall": 0.662983,
+      "F1": 0.738809,
+      "mAP50": 0.765279,
+      "mAP50_95": 0.49069
+    },
+    {
+      "Class_ID": 1,
+      "Class_Name": "Alligator crack (DPWH Code 02)",
+      "Images": 131,
+      "GT_Instances": 142,
+      "Precision": 0.862925,
+      "Recall": 0.836879,
+      "F1": 0.849703,
+      "mAP50": 0.898335,
+      "mAP50_95": 0.63298
+    },
+    {
+      "Class_ID": 2,
+      "Class_Name": "Longitudinal crack (DPWH Code 12)",
+      "Images": 130,
+      "GT_Instances": 203,
+      "Precision": 0.835544,
+      "Recall": 0.674157,
+      "F1": 0.746225,
+      "mAP50": 0.743698,
+      "mAP50_95": 0.465133
+    },
+    {
+      "Class_ID": 3,
+      "Class_Name": "Transverse crack (DPWH Code 12)",
+      "Images": 131,
+      "GT_Instances": 176,
+      "Precision": 0.82715,
+      "Recall": 0.686047,
+      "F1": 0.75002,
+      "mAP50": 0.784264,
+      "mAP50_95": 0.510832
+    }
   ],
-  "supported_class_count": 4,
-  "output_class_count": 5,
+  "threshold_sweep": [
+    {
+      "Conf_Threshold": 0.2,
+      "TP": 1040,
+      "FP": 380,
+      "FN": 219,
+      "Precision": 0.7324,
+      "Recall": 0.8261,
+      "F1": 0.7764,
+      "Neg_FP": "0/0",
+      "Neg_FP_Pct": 0.0,
+      "Clean_Reject_Pct": 100.0
+    },
+    {
+      "Conf_Threshold": 0.25,
+      "TP": 1025,
+      "FP": 331,
+      "FN": 234,
+      "Precision": 0.7559,
+      "Recall": 0.8141,
+      "F1": 0.7839,
+      "Neg_FP": "0/0",
+      "Neg_FP_Pct": 0.0,
+      "Clean_Reject_Pct": 100.0
+    },
+    {
+      "Conf_Threshold": 0.3,
+      "TP": 1011,
+      "FP": 277,
+      "FN": 248,
+      "Precision": 0.7849,
+      "Recall": 0.803,
+      "F1": 0.7939,
+      "Neg_FP": "0/0",
+      "Neg_FP_Pct": 0.0,
+      "Clean_Reject_Pct": 100.0
+    },
+    {
+      "Conf_Threshold": 0.35,
+      "TP": 993,
+      "FP": 232,
+      "FN": 266,
+      "Precision": 0.8106,
+      "Recall": 0.7887,
+      "F1": 0.7995,
+      "Neg_FP": "0/0",
+      "Neg_FP_Pct": 0.0,
+      "Clean_Reject_Pct": 100.0
+    },
+    {
+      "Conf_Threshold": 0.4,
+      "TP": 975,
+      "FP": 207,
+      "FN": 284,
+      "Precision": 0.8249,
+      "Recall": 0.7744,
+      "F1": 0.7989,
+      "Neg_FP": "0/0",
+      "Neg_FP_Pct": 0.0,
+      "Clean_Reject_Pct": 100.0
+    },
+    {
+      "Conf_Threshold": 0.45,
+      "TP": 954,
+      "FP": 183,
+      "FN": 305,
+      "Precision": 0.8391,
+      "Recall": 0.7577,
+      "F1": 0.7963,
+      "Neg_FP": "0/0",
+      "Neg_FP_Pct": 0.0,
+      "Clean_Reject_Pct": 100.0
+    }
+  ],
+  "hard_negative_fp_benchmark": [],
+  "format_parity_check": [
+    {
+      "Format": "PyTorch_FP32",
+      "File": "best.pt",
+      "Size_MB": 21.52,
+      "Precision": 0.8467,
+      "Recall": 0.733,
+      "mAP50": 0.7962,
+      "c0_Pothole": 0.7405,
+      "c1_Allig": 0.8338,
+      "c2_Long": 0.7901,
+      "c3_Trans": 0.8204
+    },
+    {
+      "Format": "TFLite_FP32",
+      "File": "best_float32.tflite",
+      "Size_MB": 42.74,
+      "Precision": 0.7994,
+      "Recall": 0.7105,
+      "mAP50": 0.7668,
+      "c0_Pothole": 0.7412,
+      "c1_Allig": 0.8104,
+      "c2_Long": 0.7324,
+      "c3_Trans": 0.7831
+    },
+    {
+      "Format": "TFLite_INT8",
+      "File": "best_int8.tflite",
+      "Size_MB": 11.22,
+      "Precision": 0.8038,
+      "Recall": 0.7109,
+      "mAP50": 0.7741,
+      "c0_Pothole": 0.7357,
+      "c1_Allig": 0.8125,
+      "c2_Long": 0.7487,
+      "c3_Trans": 0.7994
+    }
+  ],
+  "speed_benchmark": "YOLOv8s @ 640 (T4 GPU): 29.64 ms/img (33.7 FPS)",
+  "model_id": "dpwh-v7-yolov8s-832",
+  "input_size": [
+    832,
+    832
+  ],
   "output_shape": [
     1,
-    9,
-    7581
-  ]
+    8,
+    14196
+  ],
+  "primary_model": "best_float16.tflite"
 }

@@ -378,14 +378,16 @@ public class FlutterVisionPlugin implements FlutterPlugin, MethodCallHandler {
                 int srcHeight = bitmap.getHeight();
 
                 int inputHeight, inputWidth;
+                boolean isNchw = false;
                 if (shape.length == 3) {
                     // Format: [height, width, channels] 
                     inputHeight = shape[0];
                     inputWidth = shape[1];
                 } else if (shape.length == 4) {
-                    // Format: [batch, height, width, channels]
-                    inputHeight = shape[1];
-                    inputWidth = shape[2];
+                    isNchw = shape[1] == 3 && shape[3] != 3;
+                    // Format: [batch, channels, height, width] (NCHW) or [batch, height, width, channels] (NHWC)
+                    inputHeight = isNchw ? shape[2] : shape[1];
+                    inputWidth = isNchw ? shape[3] : shape[2];
                 } else {
                     throw new Exception("Unsupported tensor shape length: " + shape.length);
                 }
@@ -424,6 +426,22 @@ public class FlutterVisionPlugin implements FlutterPlugin, MethodCallHandler {
                     }
                 }
                 byteBuffer = utils.feedInputTensor(bitmap, inputWidth, inputHeight, srcWidth, srcHeight, 0, 255);
+                if (isNchw) {
+                    int hw = inputWidth * inputHeight;
+                    java.nio.ByteBuffer nchwBuffer = java.nio.ByteBuffer.allocateDirect(4 * 3 * hw);
+                    nchwBuffer.order(java.nio.ByteOrder.nativeOrder());
+                    byteBuffer.rewind();
+                    java.nio.FloatBuffer srcFloats = byteBuffer.asFloatBuffer();
+                    java.nio.FloatBuffer dstFloats = nchwBuffer.asFloatBuffer();
+                    for (int i = 0; i < hw; i++) {
+                        int base = i * 3;
+                        dstFloats.put(i, srcFloats.get(base));
+                        dstFloats.put(hw + i, srcFloats.get(base + 1));
+                        dstFloats.put(2 * hw + i, srcFloats.get(base + 2));
+                    }
+                    nchwBuffer.rewind();
+                    byteBuffer = nchwBuffer;
+                }
                 
                 // Run detection
                 List<Map<String, Object>> detections = yolo.detect_task(byteBuffer, srcHeight, srcWidth, 

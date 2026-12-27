@@ -1,11 +1,11 @@
 ========================================
 THESIS INFERENCE SPEED BENCHMARK REPORT
 ========================================
-Model: yolov8m.pt (DPWH Road Defect Detector)
-Input Resolution: 608 x 608
-Hardware: Tesla T4
+Model: yolov8s (DPWH v3 Road Defect Detector)
+Input Resolution: 640 x 640
+Hardware: Tesla T4 GPU
 Iterations Tested: 100
-Average Latency: 44.43 ms (+/- 0.81 ms)
-Throughput (FPS): 22.51 Frames/Second
-Real-Time Capability: Near Real-Time
+Average Latency: 17.15 ms
+Throughput (FPS): 58.30 Frames/Second
+Real-Time Capability: Real-Time
 ========================================

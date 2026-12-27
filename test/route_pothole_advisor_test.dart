@@ -1285,5 +1285,44 @@ void main() {
         expect(input.resolvedPotholeDetectionCount, 1);
       },
     );
+
+    test(
+      'formats combined defect labels and natural proximity voice announcements',
+      () {
+        expect(
+          RoutePotholeAdvisor.formatCombinedDefectNames([
+            'Alligator crack',
+            'Pothole',
+            'pothole',
+          ]),
+          'Pothole & Alligator crack',
+        );
+        expect(
+          RoutePotholeAdvisor.formatCombinedDefectNames([
+            'Alligator crack',
+            'Pothole',
+          ], forSpeech: true),
+          'pothole and alligator crack',
+        );
+        expect(
+          RoutePotholeAdvisor.formatProximityVoiceAnnouncement(['Pothole']),
+          'Caution! Pothole is in your proximity. Slow down.',
+        );
+        expect(
+          RoutePotholeAdvisor.formatProximityVoiceAnnouncement([
+            'Alligator crack',
+            'Pothole',
+          ]),
+          'Caution! Pothole and alligator crack are in your proximity. Slow down.',
+        );
+        expect(
+          RoutePotholeAdvisor.formatVoiceAlertAnnouncement(
+            150,
+            defectNames: ['Pothole', 'Alligator crack'],
+          ),
+          'Reported pothole and alligator crack ahead in 150 meters.',
+        );
+      },
+    );
   });
 }

@@ -1,3 +1,4 @@
+import 'report_status.dart';
 import 'dart:math' as math;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dpwh_standards.dart';
@@ -192,10 +193,10 @@ class ApprovalPriority {
       final data = doc.data() as Map<String, dynamic>?;
       if (data == null) continue;
 
-      final status = (data['status'] as String? ?? 'pending').toLowerCase();
+      final status = reportStatus(data);
       final uid = data['reporterUid'] as String? ?? '';
 
-      if (status == 'approved') {
+      if (status == 'approved' || status == 'fixed') {
         approved[uid] = (approved[uid] ?? 0) + 1;
       } else if (status == 'rejected') {
         rejected[uid] = (rejected[uid] ?? 0) + 1;
@@ -203,13 +204,16 @@ class ApprovalPriority {
 
       final lat = (data['latitude'] as num?)?.toDouble();
       final lon = (data['longitude'] as num?)?.toDouble();
-      if (lat == null || lon == null || !lat.isFinite || !lon.isFinite)
+      if (lat == null || lon == null || !lat.isFinite || !lon.isFinite) {
         continue;
+      }
 
       if (status == 'pending') pending.add(doc);
 
-      // Rejected and soft-deleted reports are not evidence of anything.
-      if (status == 'rejected' || status == 'deleted') continue;
+      // Rejected, soft-deleted, and merged reports are not separate evidence.
+      if (status != 'pending' && status != 'approved') {
+        continue;
+      }
 
       final li = _latIdx(lat);
       final key = '$li:${_lonIdx(lon, li)}';
@@ -332,7 +336,9 @@ class ApprovalPriority {
           }
         }
       }
-      final corro = 1 - math.pow(0.55, witnesses.length).toDouble();
+      final mergedCorro =
+          ((data['corroborationCount'] as num?)?.toInt() ?? 0).clamp(0, 20);
+      final corro = 1 - math.pow(0.55, witnesses.length + mergedCorro).toDouble();
 
       final hasPhoto = (data['imageUrl'] as String? ?? '').trim().isNotEmpty;
       final credibility =

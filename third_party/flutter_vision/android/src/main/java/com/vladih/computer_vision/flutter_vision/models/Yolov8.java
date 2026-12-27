@@ -32,21 +32,46 @@ public class Yolov8 extends Yolo {
                                                  float class_threshold) throws Exception {
         try {
             int[] input_shape = this.interpreter.getInputTensor(0).shape();
+            boolean isNchw = input_shape.length == 4 && input_shape[1] == 3 && input_shape[3] != 3;
+            int inputHeight = isNchw ? input_shape[2] : input_shape[1];
+            int inputWidth = isNchw ? input_shape[3] : input_shape[2];
             long started = android.os.SystemClock.elapsedRealtime();
             this.interpreter.run(byteBuffer, this.output);
             long inferenceMs = android.os.SystemClock.elapsedRealtime() - started;
-            //INFO: output from detection model is not normalized
+            //INFO: output from detection model is normalized or pixel-space depending on export
             List<float[]> boxes = filter_box(this.output, iou_threshold, conf_threshold,
-                    class_threshold, input_shape[1], input_shape[2]);
-            boxes = restore_size(boxes, input_shape[1], input_shape[2], source_width, source_height);
-            android.util.Log.i("Yolo", "inference=" + inferenceMs + " ms; postprocess="
-                    + (android.os.SystemClock.elapsedRealtime() - started - inferenceMs) + " ms");
+                    class_threshold, inputWidth, inputHeight);
+            boxes = restore_size(boxes, inputWidth, inputHeight, source_width, source_height);
+            float[] peak = summarizeMaxScore(this.output);
+            android.util.Log.i("Yolo", String.format(java.util.Locale.US,
+                    "inference=%d ms; postprocess=%d ms; maxScore=%.3f (cls=%d); kept=%d",
+                    inferenceMs,
+                    (android.os.SystemClock.elapsedRealtime() - started - inferenceMs),
+                    peak[0], (int) peak[1], boxes.size()));
             return out(boxes, this.labels);
         } catch (Exception e) {
             throw e;
         } finally {
             byteBuffer.clear();
         }
+    }
+
+    protected static float[] summarizeMaxScore(float[][][] modelOutputs) {
+        float best = 0f;
+        int bestCls = 0;
+        int classIndex = 4;
+        int dimension = modelOutputs[0][0].length;
+        int rows = modelOutputs[0].length;
+        for (int i = 0; i < dimension; i++) {
+            for (int j = classIndex; j < rows; j++) {
+                float v = modelOutputs[0][j][i];
+                if (v > best) {
+                    best = v;
+                    bestCls = j - classIndex;
+                }
+            }
+        }
+        return new float[]{best, bestCls};
     }
 
     @Override
@@ -61,10 +86,16 @@ public class Yolov8 extends Yolo {
             int max_index = 0;
             float max = 0f;
             for (int i = 0; i < dimension; i++) {
-                float x1 = (model_outputs[0][0][i] - model_outputs[0][2][i] / 2f)* input_width;
-                float y1 = (model_outputs[0][1][i] - model_outputs[0][3][i] / 2f)* input_height;
-                float x2 = (model_outputs[0][0][i] + model_outputs[0][2][i] / 2f)* input_width;
-                float y2 = (model_outputs[0][1][i] + model_outputs[0][3][i] / 2f)* input_height;
+                float cx = model_outputs[0][0][i];
+                float cy = model_outputs[0][1][i];
+                float bw = model_outputs[0][2][i];
+                float bh = model_outputs[0][3][i];
+                float sx = (cx <= 2f && cy <= 2f && bw <= 2f && bh <= 2f) ? input_width : 1f;
+                float sy = (cx <= 2f && cy <= 2f && bw <= 2f && bh <= 2f) ? input_height : 1f;
+                float x1 = (cx - bw / 2f) * sx;
+                float y1 = (cy - bh / 2f) * sy;
+                float x2 = (cx + bw / 2f) * sx;
+                float y2 = (cy + bh / 2f) * sy;
 
                 max_index = class_index;
                 max = model_outputs[0][max_index][i];

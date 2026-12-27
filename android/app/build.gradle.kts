@@ -1,3 +1,6 @@
+import java.security.MessageDigest
+import java.util.HexFormat
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
@@ -38,7 +41,6 @@ android {
     // memory-mapped by the TFLite runtime, causing silent zero-detection failures.
     aaptOptions {
         noCompress("tflite")
-        noCompress("pmtiles")
     }
 
     buildTypes {
@@ -62,5 +64,31 @@ dependencies {
 
 flutter {
     source = "../.."
+}
+
+// Pin both Android inference paths to the verified DPWH v7 (832x832) export.
+val v3ModelHashes = mapOf(
+    "best_float16.tflite" to "315f82551cb08544e28f4e0e4ea242b5d2ae85cf419f31453fa729776f7ba60c",
+    "live_backbone.tflite" to "b9f5e92f99f53013644051581532bc990939ae9e901db5595f6d1b61099f1eae",
+    "live_head.tflite" to "46740f2457734596e60fb1af046787539ba697684661154b78512367af98347d",
+)
+val v3ModelDirectory = file("../../assets/dpwh_thesis_optimized")
+val verifyRoadSenseV3Model by tasks.registering {
+    inputs.files(v3ModelHashes.keys.map(v3ModelDirectory::resolve))
+    doLast {
+        for ((name, expected) in v3ModelHashes) {
+            val model = v3ModelDirectory.resolve(name)
+            check(model.isFile) { "Missing RoadSense DPWH v3 model asset: $name" }
+            val hash = HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(model.readBytes())
+            )
+            check(hash == expected) {
+                "RoadSense requires the verified DPWH v3 export for $name."
+            }
+        }
+    }
+}
+tasks.named("preBuild") {
+    dependsOn(verifyRoadSenseV3Model)
 }
 

@@ -45,6 +45,8 @@ class FirebaseFunctionsClient {
   static const String _uploadFunctionsBaseUrl = String.fromEnvironment(
     'UPLOAD_FUNCTIONS_BASE_URL',
   );
+  static const String _hostedMobileUploadHost =
+      'roadsense-upload-2026.azurewebsites.net';
 
   final http.Client _httpClient;
   final bool hasCustomHttpClient;
@@ -89,6 +91,12 @@ class FirebaseFunctionsClient {
           'http://$emulatorHost:5001/$projectId/us-central1/$functionName',
         ),
       ];
+    }
+    if (functionName == 'issueReportUploadUrl' &&
+        !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
+      return [Uri.https(_hostedMobileUploadHost, '/$functionName')];
     }
     final projectId = Firebase.apps.isNotEmpty
         ? Firebase.app().options.projectId

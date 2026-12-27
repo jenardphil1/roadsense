@@ -1,19 +1,15 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:latlong2/latlong.dart';
-import 'package:my_flutter_app/app_design.dart';
 import 'package:my_flutter_app/auth_screen.dart';
-import 'package:my_flutter_app/dpwh_standards.dart';
 import 'package:my_flutter_app/map_screen.dart';
 import 'package:my_flutter_app/mobile_components.dart';
 import 'package:my_flutter_app/onboarding_screen.dart';
 import 'package:my_flutter_app/profile_screen.dart';
-import 'package:my_flutter_app/road_hazard_marker.dart';
 import 'package:my_flutter_app/settings_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'test_fonts.dart';
 
 class _ViewportProfile {
   final String name;
@@ -89,17 +85,7 @@ Future<void> _pumpAcrossProfiles(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUpAll(() async {
-    final font = File('C:/Windows/Fonts/arial.ttf');
-    if (font.existsSync()) {
-      final bytes = await font.readAsBytes();
-      for (final family in ['Roboto', 'monospace']) {
-        final loader = FontLoader(family)
-          ..addFont(Future.value(ByteData.sublistView(bytes)));
-        await loader.load();
-      }
-    }
-  });
+  setUpAll(loadTestFonts);
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -204,52 +190,5 @@ void main() {
         ),
       ),
     );
-  });
-
-  test('DpwhStandards swaps Longitudinal <-> Transverse for side-of-road perspective', () {
-    expect(
-      DpwhStandards.remapCrackTagForPerspective(
-        'Longitudinal crack (DPWH Code 12)',
-        swapLongitudinalTransverse: true,
-      ),
-      DpwhStandards.transverseCrack.name,
-    );
-    expect(
-      DpwhStandards.remapCrackTagForPerspective(
-        'Transverse crack (DPWH Code 12)',
-        swapLongitudinalTransverse: true,
-      ),
-      DpwhStandards.longitudinalCrack.name,
-    );
-    expect(
-      DpwhStandards.remapCrackTagForPerspective(
-        'Pothole (DPWH Code 01)',
-        swapLongitudinalTransverse: true,
-      ),
-      'Pothole (DPWH Code 01)',
-    );
-    expect(
-      DpwhStandards.remapCrackTagForPerspective(
-        'Alligator crack (DPWH Code 12)',
-        swapLongitudinalTransverse: true,
-      ),
-      'Alligator crack (DPWH Code 12)',
-    );
-    expect(
-      DpwhStandards.remapCrackTagForPerspective(
-        'Longitudinal crack',
-        swapLongitudinalTransverse: false,
-      ),
-      'Longitudinal crack',
-    );
-    final remapped = DpwhStandards.remapDetectionsForPerspective(
-      [
-        {'tag': 'Transverse crack', 'box': [0, 0, 10, 10, 0.9]},
-        {'tag': 'Pothole', 'box': [0, 0, 10, 10, 0.9]},
-      ],
-      swapLongitudinalTransverse: true,
-    );
-    expect(remapped[0]['tag'], DpwhStandards.longitudinalCrack.name);
-    expect(remapped[1]['tag'], 'Pothole');
   });
 }

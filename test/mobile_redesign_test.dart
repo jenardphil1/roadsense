@@ -1,8 +1,6 @@
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_flutter_app/app_design.dart';
 import 'package:my_flutter_app/auth_screen.dart';
@@ -12,6 +10,8 @@ import 'package:my_flutter_app/mobile_tour.dart';
 import 'package:my_flutter_app/onboarding_screen.dart';
 import 'package:my_flutter_app/settings_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'test_fonts.dart';
 
 double _contrastRatio(Color a, Color b) {
   final la = a.computeLuminance();
@@ -24,17 +24,7 @@ double _contrastRatio(Color a, Color b) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUpAll(() async {
-    final font = File('C:/Windows/Fonts/arial.ttf');
-    if (font.existsSync()) {
-      final bytes = await font.readAsBytes();
-      for (final family in ['Roboto', 'monospace']) {
-        final loader = FontLoader(family)
-          ..addFont(Future.value(ByteData.sublistView(bytes)));
-        await loader.load();
-      }
-    }
-  });
+  setUpAll(loadTestFonts);
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -768,15 +758,15 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.bySemanticsLabel('RoadSense AI logo'), findsWidgets);
-        expect(find.text('NEXT'), findsOneWidget);
+        expect(find.text('Next'), findsOneWidget);
         expect(find.text('Take Manual Photo'), findsNothing);
 
-        await tester.tap(find.text('NEXT'));
+        await tester.tap(find.text('Next'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
 
-        expect(find.text('Live AI Scanner'), findsOneWidget);
-        expect(find.text('Review & Submit'), findsOneWidget);
+        expect(find.text('Scan Roads with AI'), findsOneWidget);
+        expect(find.text('Keep the road in view'), findsOneWidget);
         expect(find.text('Single Photo'), findsNothing);
         expect(find.text('Take Manual Photo'), findsNothing);
         expect(tester.takeException(), isNull);
@@ -784,7 +774,7 @@ void main() {
     );
 
     testWidgets(
-      'AuthScreen Register tab displays 6-digit verification code notice without legacy link copy',
+      'AuthScreen Register tab describes the Firebase verification link',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(390, 844));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -802,10 +792,10 @@ void main() {
         await tester.pump(const Duration(milliseconds: 450));
 
         expect(
-          find.textContaining('6-digit verification code'),
+          find.textContaining('A verification link will be sent'),
           findsOneWidget,
         );
-        expect(find.textContaining('verification link'), findsNothing);
+        expect(find.textContaining('6-digit verification code'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

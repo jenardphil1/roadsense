@@ -3,6 +3,8 @@
 library;
 
 import 'road_sense_brand.dart';
+import 'report_status.dart';
+import 'report_approval_notifications.dart';
 
 import 'dart:async';
 import 'package:flutter/foundation.dart'
@@ -21,11 +23,13 @@ import 'web_profile_screen.dart';
 import 'web_map_screen.dart';
 import 'web_report_query.dart';
 import 'app_settings.dart';
+import 'data_saver.dart';
 import 'web_design.dart';
 import 'road_report_cache.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  unawaited(DataSaver.instance.restore());
 
   // Catch any Flutter framework errors and display them
   FlutterError.onError = (FlutterErrorDetails details) {
@@ -281,14 +285,20 @@ class _RoleRouterState extends State<_RoleRouter> {
   @override
   void initState() {
     super.initState();
-    _roleFuture = CloudService.instance.getUserRole(widget.uid);
+    _roleFuture = CloudService.instance.getUserRole(
+      widget.uid,
+      timeout: const Duration(seconds: 10),
+    );
   }
 
   @override
   void didUpdateWidget(covariant _RoleRouter oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.uid != widget.uid) {
-      _roleFuture = CloudService.instance.getUserRole(widget.uid);
+      _roleFuture = CloudService.instance.getUserRole(
+        widget.uid,
+        timeout: const Duration(seconds: 10),
+      );
     }
   }
 
@@ -332,9 +342,16 @@ class _WebUserHome extends StatefulWidget {
 }
 
 class _WebUserHomeState extends State<_WebUserHome> {
+  final _approvalAlerts = ReportApprovalNotifications();
   late WebShellRoute _activeRoute = widget.urlListenable.value.route;
+  late bool _openedProfile = _activeRoute != WebShellRoute.map;
   late String? _selectedReportId = widget.urlListenable.value.selectedReportId;
   List<PotholeMarker> _potholes = [];
+  List<PotholeMarker> _fixedReports = const [];
+  StreamSubscription<QuerySnapshot>? _fixedSub;
+  final Map<String, Map<String, dynamic>> _fixedDocs = {};
+  bool _loadingFixed = false;
+  String? _fixedError;
   int _myReportsCount = 0;
   bool _isCloudLoading = true;
   String? _cloudError;
@@ -386,6 +403,7 @@ class _WebUserHomeState extends State<_WebUserHome> {
     _potholesSub?.cancel();
     _myPotholesSub?.cancel();
     _userMetaSub?.cancel();
+    _fixedSub?.cancel();
     super.dispose();
   }
 
@@ -404,6 +422,7 @@ class _WebUserHomeState extends State<_WebUserHome> {
         next.selectedReportId != _selectedReportId) {
       setState(() {
         _activeRoute = next.route;
+        if (next.route != WebShellRoute.map) _openedProfile = true;
         _selectedReportId = next.selectedReportId;
       });
     }
@@ -494,12 +513,46 @@ class _WebUserHomeState extends State<_WebUserHome> {
     });
   }
 
+  // Repair history is opt-in. Keep the normal live feed and route cache small.
+  void _showFixedReports(bool show) {
+    _fixedSub?.cancel();
+    _fixedSub = null;
+    _fixedDocs.clear();
+    setState(() {
+      _loadingFixed = show;
+      _fixedError = null;
+      if (!show) _fixedReports = const [];
+    });
+    if (!show) return;
+    _fixedSub = CloudService.instance.streamFixedPotholes().listen(
+      (snapshot) {
+        if (!mounted) return;
+        _fixedDocs.clear();
+        for (final doc in snapshot.docs) {
+          _fixedDocs[doc.id] = doc.data() as Map<String, dynamic>;
+        }
+        _loadingFixed = false;
+        _fixedError = null;
+        _rebuildWebPotholeMarkers();
+      },
+      onError: (Object error) {
+        if (!mounted) return;
+        setState(() {
+          _loadingFixed = false;
+          _fixedError = 'Could not load fixed reports. Please retry.';
+        });
+      },
+    );
+  }
+
   void _rebuildWebPotholeMarkers({bool fromLiveStream = false}) {
     final currentUser = CloudService.instance.currentUser;
     final merged = <String, Map<String, dynamic>>{}
+      ..addAll(_fixedDocs)
       ..addAll(_approvedDocMap)
       ..addAll(_userDocMap);
     final cloudPotholes = <PotholeMarker>[];
+    final repaired = <PotholeMarker>[];
     final cacheRecords = <CachedReportRecord>[];
     int ownActiveCount = 0;
 
@@ -519,15 +572,8 @@ class _WebUserHomeState extends State<_WebUserHome> {
         if (lat == null || lng == null) continue;
 
         final imageUrl = data['imageUrl'] as String? ?? '';
-        final status = (data['status'] as String? ?? 'pending')
-            .toLowerCase()
-            .trim();
-        final bool isResolved =
-            data['resolved'] == true ||
-            data['isResolved'] == true ||
-            status == 'resolved' ||
-            status == 'fixed' ||
-            status == 'closed';
+        final status = reportStatus(data);
+        final isResolved = status == 'fixed';
         final bool isAccessible =
             data['isAccessible'] != false && data['accessible'] != false;
         final overallSeverity = (data['overallSeverity'] as String? ?? 'medium')
@@ -553,11 +599,10 @@ class _WebUserHomeState extends State<_WebUserHome> {
         final defectClass =
             DpwhStandards.classForReport(data) ??
             DpwhStandards.classifyByCode(primaryDpwhCode);
-        final responseTime =
-            data['responseTime'] as String? ?? defectClass.responseTime;
-        final correctiveMeasure =
-            data['correctiveMeasure'] as String? ??
-            defectClass.correctiveMeasure;
+        final maintenance = DpwhStandards.maintenanceForReport(
+          data,
+          defectClass,
+        );
         final detections = DpwhStandards.parseDetectionsWithFallback(data);
         final double? roadBearingDeg =
             (data['roadBearingDeg'] as num?)?.toDouble() ??
@@ -589,17 +634,19 @@ class _WebUserHomeState extends State<_WebUserHome> {
 
         if (status == 'deleted' ||
             status == 'rejected' ||
-            isResolved ||
+            status == 'merged' ||
             !isAccessible) {
           continue;
         }
-        if (status != 'approved' && !isMine) continue;
+        if (isResolved && _fixedSub == null) continue;
+        if (status != 'approved' && !isResolved && !isMine) continue;
 
         final marker = PotholeMarker(
           docId: docId,
           canonicalDefectId: canonicalDefectId,
           location: LatLng(lat, lng),
           imagePath: imageUrl,
+          repairPhotos: RepairPhotos.fromMap(data),
           timestamp: timestamp,
           status: status,
           isResolved: isResolved,
@@ -610,8 +657,8 @@ class _WebUserHomeState extends State<_WebUserHome> {
           reporterUid: reporterUid,
           primaryDpwhCode: primaryDpwhCode,
           primaryDefect: primaryDefect,
-          responseTime: responseTime,
-          correctiveMeasure: correctiveMeasure,
+          responseTime: maintenance.responseTime,
+          correctiveMeasure: maintenance.correctiveMeasure,
           barangay: (data['barangay'] as String? ?? '').trim(),
           city: (data['city'] as String? ?? '').trim(),
           province: (data['province'] as String? ?? '').trim(),
@@ -625,6 +672,10 @@ class _WebUserHomeState extends State<_WebUserHome> {
           roadBearingDeg: roadBearingDeg,
           roadMatched: roadMatched,
         );
+        if (isResolved) {
+          repaired.add(marker);
+          continue;
+        }
         cloudPotholes.add(marker);
 
         if (status == 'approved' && !isResolved) {
@@ -667,10 +718,11 @@ class _WebUserHomeState extends State<_WebUserHome> {
     if (mounted) {
       setState(() {
         _potholes = cloudPotholes;
+        _fixedReports = repaired;
         _myReportsCount = ownActiveCount;
-        _isCloudLoading = false;
-        _cloudError = null;
         if (fromLiveStream) {
+          _isCloudLoading = false;
+          _cloudError = null;
           _reportsLastUpdatedAt = DateTime.now();
           _isUsingCachedData = false;
         }
@@ -722,6 +774,9 @@ class _WebUserHomeState extends State<_WebUserHome> {
             .streamUserPotholes(uid)
             .listen(
               (snapshot) {
+                if (!mounted || CloudService.instance.currentUser?.uid != uid) {
+                  return;
+                }
                 _userDocMap.clear();
                 for (final doc in snapshot.docs) {
                   final data = doc.data() as Map<String, dynamic>?;
@@ -729,6 +784,30 @@ class _WebUserHomeState extends State<_WebUserHome> {
                     _userDocMap[doc.id] = data;
                   }
                 }
+                unawaited(
+                  _approvalAlerts.observe(
+                    uid: uid,
+                    reports: _userDocMap,
+                    fromCache: snapshot.metadata.isFromCache,
+                    isCurrent: () =>
+                        mounted &&
+                        CloudService.instance.currentUser?.uid == uid,
+                    onApproved: (ids) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        approvalSnackBar(
+                          ids,
+                          onView: () {
+                            if (mounted) {
+                              unawaited(
+                                _navigateToRoute(WebShellRoute.reports),
+                              );
+                            }
+                          },
+                        ),
+                      );
+                    },
+                  ),
+                );
                 _rebuildWebPotholeMarkers(fromLiveStream: false);
               },
               onError: (e) {
@@ -793,6 +872,7 @@ class _WebUserHomeState extends State<_WebUserHome> {
         : (reportId ?? (route == _activeRoute ? _selectedReportId : null));
     setState(() {
       _activeRoute = route;
+      if (route != WebShellRoute.map) _openedProfile = true;
       _selectedReportId = nextReportId;
     });
     widget.onPushUrlState(
@@ -898,6 +978,8 @@ class _WebUserHomeState extends State<_WebUserHome> {
                 MapScreen(
                   key: _mapScreenKey,
                   detectedPotholes: _potholes,
+                  fixedReports: _fixedReports,
+                  onShowFixedReports: _showFixedReports,
                   onDeleteDetectedPothole: (pothole) async {
                     if (pothole.docId != null && pothole.docId!.isNotEmpty) {
                       await CloudService.instance.userSoftDeletePothole(
@@ -912,9 +994,11 @@ class _WebUserHomeState extends State<_WebUserHome> {
                   showEmbeddedNavSwitcher: false,
                   currentUid: uid,
                   isAdminUser: false,
-                  isCloudLoading: _isCloudLoading,
-                  cloudError: _cloudError,
-                  onRetryCloud: _subscribePotholes,
+                  isCloudLoading: _isCloudLoading || _loadingFixed,
+                  cloudError: _fixedError ?? _cloudError,
+                  onRetryCloud: _fixedError == null
+                      ? _subscribePotholes
+                      : () => _showFixedReports(true),
                   reportsLastUpdatedAt: _reportsLastUpdatedAt,
                   isUsingCachedData: _isUsingCachedData,
                   initialReportId: _selectedReportId,
@@ -934,33 +1018,39 @@ class _WebUserHomeState extends State<_WebUserHome> {
                   },
                   onSyncMapViewport: _syncMapViewport,
                 ),
-                ProfileScreen(
-                  embeddedInShell: true,
-                  activeRoute: _activeRoute == WebShellRoute.account
-                      ? WebShellRoute.account
-                      : WebShellRoute.reports,
-                  onNavigateRoute: (route) =>
-                      unawaited(_navigateToRoute(route)),
-                  onUnsavedChangesChanged: (dirty) {
-                    if (mounted && dirty != _hasUnsavedProfileChanges) {
-                      setState(() => _hasUnsavedProfileChanges = dirty);
-                    }
-                  },
-                  onOpenHelp: _openHelpDialog,
-                  onOpenSettings: _openSettingsDialog,
-                  onSwitchToMap: () =>
-                      unawaited(_navigateToRoute(WebShellRoute.map)),
-                  onLocateOnMap: (location, docId, data) async {
-                    await _navigateToRoute(WebShellRoute.map, reportId: docId);
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      _mapScreenKey.currentState?.locatePothole(
-                        location,
-                        docId,
-                        data,
+                if (_openedProfile)
+                  ProfileScreen(
+                    embeddedInShell: true,
+                    activeRoute: _activeRoute == WebShellRoute.account
+                        ? WebShellRoute.account
+                        : WebShellRoute.reports,
+                    onNavigateRoute: (route) =>
+                        unawaited(_navigateToRoute(route)),
+                    onUnsavedChangesChanged: (dirty) {
+                      if (mounted && dirty != _hasUnsavedProfileChanges) {
+                        setState(() => _hasUnsavedProfileChanges = dirty);
+                      }
+                    },
+                    onOpenHelp: _openHelpDialog,
+                    onOpenSettings: _openSettingsDialog,
+                    onSwitchToMap: () =>
+                        unawaited(_navigateToRoute(WebShellRoute.map)),
+                    onLocateOnMap: (location, docId, data) async {
+                      await _navigateToRoute(
+                        WebShellRoute.map,
+                        reportId: docId,
                       );
-                    });
-                  },
-                ),
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        _mapScreenKey.currentState?.locatePothole(
+                          location,
+                          docId,
+                          data,
+                        );
+                      });
+                    },
+                  )
+                else
+                  const SizedBox.shrink(),
               ],
             ),
           ),

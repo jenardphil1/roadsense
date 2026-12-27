@@ -1,6 +1,10 @@
 import 'dart:typed_data';
+import 'dart:ui';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:my_flutter_app/dpwh_standards.dart';
 import 'package:my_flutter_app/live_detection_snapshot.dart';
+import 'package:my_flutter_app/model_detections.dart';
+import 'package:my_flutter_app/scan_frame_crop.dart';
 
 void main() {
   final start = DateTime(2026, 11, 16);
@@ -21,6 +25,52 @@ void main() {
     results,
     time(ms),
   );
+
+  for (final size in [const Size(200, 300), const Size(300, 200)]) {
+    test('both Code 12 classes survive live capture and report at $size', () {
+      final width = size.width.toInt(), height = size.height.toInt();
+      final classes = [
+        DpwhStandards.longitudinalCrack,
+        DpwhStandards.transverseCrack,
+      ];
+      final photo = filterModelDetections(
+        [
+          for (final cls in classes)
+            {
+              'tag': cls.rawLabel,
+              ...detection(20.0 + 30 * cls.classId, cls: cls.classId),
+            },
+        ],
+        imageWidth: width,
+        imageHeight: height,
+      );
+      final live = LiveDetectionBuffer().update(
+        Uint8List(1),
+        width,
+        height,
+        photo,
+        start,
+      )!;
+      final capture = remapDetectionsToCropRect(
+        live.detections,
+        cropRect: Rect.fromLTWH(10, 20, size.width - 10, size.height - 20),
+        sourceWidth: width,
+        sourceHeight: height,
+        outputWidth: width - 10,
+        outputHeight: height - 20,
+      );
+      for (final stage in [photo, live.detections, capture]) {
+        expect(stage.map((d) => d['classId']), [2, 3]);
+        expect(stage.map(DpwhStandards.activeClassForDetection), classes);
+        final reports = stage.map(
+          (d) => reportDetection(d, size.width * size.height),
+        );
+        expect(reports.map((r) => r['classId']), [2, 3]);
+        expect(reports.map((r) => r['className']), classes.map((c) => c.name));
+        expect(reports.map((r) => r['rawTag']), classes.map((c) => c.rawLabel));
+      }
+    });
+  }
 
   test('small movement keeps identity and exact new-image coordinates', () {
     final b = LiveDetectionBuffer();
@@ -86,6 +136,17 @@ void main() {
     );
     expect(next.detections.map((d) => d['box'][0]), [110, 170]);
     expect(b.activeCount(time(800)), 2);
+  });
+
+  test('expiry wakes for an older track before a newer photo', () {
+    final buffer = LiveDetectionBuffer();
+    update(buffer, 0, [detection(100), detection(300)]);
+    update(buffer, 1500, [detection(110)]);
+    expect(buffer.untilExpiry(time(1500)), const Duration(milliseconds: 2500));
+    expect(buffer.untilExpiry(time(4100)), Duration.zero);
+    buffer.expire(time(4100));
+    expect(buffer.untilExpiry(time(4100)), const Duration(milliseconds: 400));
+    expect(buffer.current(time(4100)), isNotNull);
   });
 
   test('one missing pothole expires even while another remains detected', () {

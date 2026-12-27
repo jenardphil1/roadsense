@@ -20,9 +20,18 @@ import 'verified_auth_gate.dart';
 import 'admin_dashboard_screen.dart';
 import 'profile_screen.dart';
 import 'app_settings.dart';
+import 'data_saver.dart';
+import 'gps_accuracy.dart';
+import 'image_dhash.dart';
 import 'app_design.dart';
 import 'dpwh_standards.dart';
 import 'mobile_components.dart';
+import 'mobile_scanner.dart';
+import 'scanner_camera.dart';
+import 'report_image_compression.dart';
+import 'report_status.dart';
+import 'report_approval_notifications.dart';
+import 'pothole_notifier.dart';
 import 'mobile_tour.dart';
 import 'model_detections.dart';
 import 'live_detection_snapshot.dart';
@@ -33,16 +42,14 @@ import 'upload_error.dart';
 import 'email_verification_view.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 
-late List<CameraDescription> cameras;
-
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  unawaited(DataSaver.instance.restore());
   try {
     await initializeFirebase();
   } catch (e) {
-    print('Firebase initialization error: $e');
+    if (kDebugMode) debugPrint('Firebase initialization error: $e');
   }
-  cameras = [];
   runApp(const MyApp());
 }
 
@@ -149,12 +156,15 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   CameraController? _cameraController;
   Size? _liveCameraViewSize;
   double? _livePreviewAspectRatio;
-  bool _isDetecting = false;
+  final _scannerStartup = ScannerStartup();
+  ScannerFrames<XFile>? _cameraFrames;
+  Future<void>? _previousAnalysis;
   bool _isCapturingScan = false;
   final _liveBuffer = LiveDetectionBuffer();
   Timer? _liveExpiry;
-  bool _scannerStarting = false;
   bool _cameraForeground = true;
+  String? _approvalUid;
+  final Set<String> _deferredApprovals = {};
   bool _cameraRecoveryAttempted = false;
   Future<void>? _cameraDisposal;
   Future<void>? _modelLoading;
@@ -164,10 +174,10 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   // State Management
   final GlobalKey<MapScreenState> _mapScreenKey = GlobalKey<MapScreenState>();
   bool _isRealtimeMode = false;
-  bool _isSideOfRoadView = true;
   int _currentIndex = 0;
-
-  bool _shouldSwapCrackOrientation() => _isSideOfRoadView;
+  // Keep each tab's state after the first visit, without constructing both
+  // Firestore-backed profile pages during map or camera startup.
+  final _openedTabs = <int>{};
 
   // Guided spotlight tour controller and real widget anchors
   final Map<String, GlobalKey> _reportGuideTargets = {
@@ -191,7 +201,6 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   final GlobalKey _tourScannerStartKey = GlobalKey();
   final GlobalKey _tourScannerCloseKey = GlobalKey();
   final GlobalKey _tourScannerCaptureKey = GlobalKey();
-  final GlobalKey _tourScannerPerspectiveKey = GlobalKey();
   final GlobalKey _tourReviewSummaryKey = GlobalKey();
   final GlobalKey _tourReviewRetakeKey = GlobalKey();
   final GlobalKey _tourReviewSubmitKey = GlobalKey();
@@ -206,11 +215,13 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   final FlutterTts _flutterTts = FlutterTts();
 
   // Realtime state
-  final ValueNotifier<List<Map<String, dynamic>>?> _cameraRecognitionsNotifier =
-      ValueNotifier(null);
+  final _livePreview =
+      ValueNotifier<({LiveDetectionSnapshot frame, bool held})?>(null);
 
   // Static image state
   File? _staticImage;
+  Future<(Position?, LguLocationInfo?)>? _photoLocation;
+  String _enteredStreet = '';
   List<Map<String, dynamic>>? _staticRecognitions;
   final TextEditingController _reportNoteController = TextEditingController();
   int _staticImageHeight = 0;
@@ -218,8 +229,11 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   late final Future<PendingReportQueue> _pendingReports;
   PendingReportQueue? _resolvedPendingQueue;
   Timer? _pendingUploadTimer;
+  bool _syncDue = true;
+  bool _connectivityKnown = false;
   StreamSubscription<QuerySnapshot>? _potholeSubscription;
   StreamSubscription<QuerySnapshot>? _userPotholeSubscription;
+  final _approvalAlerts = ReportApprovalNotifications();
   DateTime? _reportsLastUpdatedAt;
   bool _isUsingCachedData = false;
   int _loadPotholesSeq = 0;
@@ -237,22 +251,20 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       }
       return queue;
     });
-    _retryPendingReports();
-    _pendingUploadTimer = Timer.periodic(
-      const Duration(minutes: 1),
-      (_) => _retryPendingReports(),
-    );
+    DataSaver.instance.addListener(_schedulePendingUploads);
+    _schedulePendingUploads();
     if (!kIsWeb) {
       vision = FlutterVision();
+      unawaited(PotholeNotifier.instance.restoreApprovalPreference());
       _initTTS();
       _connectivitySubscription = watchSafeOfflineState((offline) {
-        final wasOffline = _isOffline;
-        if (mounted && _isOffline != offline) {
+        if (!mounted) return;
+        _connectivityKnown = true;
+        if (_isOffline != offline) {
           setState(() => _isOffline = offline);
+          if (offline) _syncDue = true;
         }
-        if (wasOffline && !offline) {
-          _retryPendingReports();
-        }
+        _syncPendingIfDue();
       });
       _tourController.load().then((_) {
         if (mounted) _maybeStartCurrentPageTour();
@@ -265,24 +277,26 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _cameraForeground = true;
-      _retryPendingReports();
-      if (!kIsWeb && _currentIndex == 1 && !_isModelLoaded) {
-        unawaited(_loadModel());
+      _scannerStartup.resumeOrCancel();
+      if (_deferredApprovals.isNotEmpty) {
+        final ids = _deferredApprovals.toList();
+        _deferredApprovals.clear();
+        unawaited(_notifyApproval(_approvalUid!, ids));
       }
+      _syncPendingIfDue();
+      _prepareScanner();
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _cameraForeground = false;
-      if (_isRealtimeMode || _scannerStarting || _cameraController != null) {
+      if (state == AppLifecycleState.inactive && _isStartingCamera) {
+        _scannerStartup.onInactive();
+        return;
+      }
+      if (_isRealtimeMode || _isStartingCamera || _cameraController != null) {
         unawaited(_stopRealtime());
       }
-      if ((state == AppLifecycleState.paused ||
-              state == AppLifecycleState.detached) &&
-          _isModelLoaded &&
-          !_isAnalyzingPhoto) {
-        _isModelLoaded = false;
-        unawaited(vision?.closeYoloModel() ?? Future<void>.value());
-      }
+      _releaseBackgroundModel();
     }
   }
 
@@ -313,17 +327,12 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       if (lat == null || lng == null) return null;
 
       final imageUrl = data['imageUrl'] as String? ?? '';
-      final status = (data['status'] as String? ?? 'pending')
-          .toLowerCase()
-          .trim();
-      final bool isResolved =
-          data['isResolved'] == true ||
-          status == 'resolved' ||
-          status == 'fixed' ||
-          status == 'closed';
+      final status = reportStatus(data);
+      final isResolved = status == 'fixed';
       final bool isAccessible =
           data['isAccessible'] != false && data['accessible'] != false;
       if (status == 'deleted' ||
+          status == 'merged' ||
           status == 'rejected' ||
           isResolved ||
           !isAccessible) {
@@ -607,8 +616,12 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
             .streamUserPotholes(currentUser.uid)
             .listen(
               (snapshot) {
+                if (!mounted || seq != _loadPotholesSeq) return;
                 userOwnedById.clear();
+                final owned = <String, Map<String, dynamic>>{};
                 for (final doc in snapshot.docs) {
+                  final data = doc.data();
+                  if (data is Map<String, dynamic>) owned[doc.id] = data;
                   final marker = _parseFirestoreReportDoc(
                     doc,
                     approvedOnly: false,
@@ -618,6 +631,20 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                   if (marker == null || marker.docId == null) continue;
                   userOwnedById[marker.docId!] = marker;
                 }
+                unawaited(
+                  _approvalAlerts.observe(
+                    uid: currentUser.uid,
+                    reports: owned,
+                    fromCache: snapshot.metadata.isFromCache,
+                    isCurrent: () =>
+                        mounted &&
+                        seq == _loadPotholesSeq &&
+                        CloudService.instance.currentUser?.uid ==
+                            currentUser.uid,
+                    onApproved: (ids) =>
+                        unawaited(_notifyApproval(currentUser.uid, ids)),
+                  ),
+                );
                 publishMerged(fromApprovedStream: false);
               },
               onError: (e) {
@@ -628,6 +655,30 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint("Error loading Firebase potholes: $e");
     }
+  }
+
+  Future<void> _notifyApproval(String uid, List<String> ids) async {
+    if (!mounted || CloudService.instance.currentUser?.uid != uid) return;
+    if (!_cameraForeground) {
+      if (await PotholeNotifier.instance.showApproval(approvalMessage(ids))) {
+        return;
+      }
+      if (!mounted || CloudService.instance.currentUser?.uid != uid) return;
+      if (!_cameraForeground) {
+        if (_approvalUid != uid) _deferredApprovals.clear();
+        _approvalUid = uid;
+        _deferredApprovals.addAll(ids);
+        return;
+      }
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      approvalSnackBar(
+        ids,
+        onView: () {
+          if (mounted && !_isSending && !_isCapturingScan) _onTabSelected(2);
+        },
+      ),
+    );
   }
 
   Future<void> _deleteDetectedPothole(PotholeMarker pothole) async {
@@ -647,7 +698,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
 
       _loadPotholesFromDB();
     } catch (e) {
-      print('Delete pothole error: $e');
+      if (kDebugMode) debugPrint('Delete pothole error: $e');
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -669,7 +720,9 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       );
       docId = docRef.id;
     } catch (e) {
-      print('Cloud write note (local fallback used for manual dev marker): $e');
+      if (kDebugMode) {
+        debugPrint('Cloud write note (local fallback used for manual dev marker): $e');
+      }
     }
     final newMarker = PotholeMarker(
       docId: docId,
@@ -695,12 +748,18 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     if (_tourController.isRunning) {
       _tourController.cancelWithoutCompleting();
     }
-    if (index != 1 && _isRealtimeMode) {
-      _stopRealtime();
+    if (index != 1 && (_isRealtimeMode || _isStartingCamera)) {
+      unawaited(_stopRealtime());
     }
-    setState(() => _currentIndex = index);
-    if (!kIsWeb && index == 1 && !_isModelLoaded) {
-      unawaited(_loadModel());
+    setState(() {
+      _openedTabs.add(index);
+      _currentIndex = index;
+    });
+    if (index != 1) _syncPendingIfDue();
+    if (!kIsWeb && index == 1) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _prepareScanner();
+      });
     }
     if (!kIsWeb) {
       unawaited(_maybeStartCurrentPageTour());
@@ -747,7 +806,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       TourStepSpec(
         id: 'nav_scan',
         targetKey: _tourNavScanKey,
-        title: 'Live AI road scanner',
+        title: 'Road scanner',
         description:
             'Open the live camera scanner to detect road defects and capture frames for review.',
       ),
@@ -756,7 +815,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         targetKey: _tourNavReportsKey,
         title: 'Track your reports',
         description:
-            'View queued uploads, Pending review status, and Approved reports.',
+            'View queued uploads, reports under review and repair status.',
       ),
       TourStepSpec(
         id: 'nav_profile',
@@ -874,9 +933,9 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         TourStepSpec(
           id: 'scanner_start',
           targetKey: _tourScannerStartKey,
-          title: 'Start Live AI Scanner',
+          title: 'Open camera',
           description:
-              'Opens the real-time 4-class camera scanner to detect potholes and road cracks. Camera permission is requested only when you start.',
+              'Allow camera access when prompted. Point the camera at a pothole or road crack.',
         ),
         TourStepSpec(
           id: 'scanner_close',
@@ -907,18 +966,11 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       MobileTourId.liveScanner,
       [
         TourStepSpec(
-          id: 'live_scanner_perspective',
-          targetKey: _tourScannerPerspectiveKey,
-          title: 'Side of road vs. Along road',
-          description:
-              'Pick "Side of road" when scanning from the roadside or "Along road" when facing down the lane so Longitudinal and Transverse cracks are labeled accurately.',
-        ),
-        TourStepSpec(
           id: 'live_scanner_capture',
           targetKey: _tourScannerCaptureKey,
-          title: 'Save Scan Frame',
+          title: 'Take a photo',
           description:
-              'Hold steady over the defect, then tap Save Scan Frame to capture the visible cropped frame for review.',
+              'Hold steady and tap the round shutter. You can check the photo before submitting.',
         ),
         TourStepSpec(
           id: 'live_scanner_close',
@@ -942,9 +994,9 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       TourStepSpec(
         id: 'review_summary',
         targetKey: _tourReviewSummaryKey,
-        title: 'Detected defect & saved frame',
+        title: 'Review the photo',
         description:
-            'Shows every detected DPWH class, confidence score, and cropped scan frame. Tap the photo to zoom; nothing is submitted yet.',
+            'Tap a detection to see the repair guidance. Tap the photo to zoom.',
       ),
       TourStepSpec(
         id: 'review_submit',
@@ -957,8 +1009,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         id: 'review_retake',
         targetKey: _tourReviewRetakeKey,
         title: 'Retake scan',
-        description:
-            'Discard this saved frame and return to the live scanner to capture another.',
+        description: 'Discard this photo and reopen the camera.',
       ),
     ];
     _tourController.startTour(MobileTourId.review, steps, force: force);
@@ -1035,7 +1086,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                   1,
                   Icons.camera_alt_outlined,
                   'Scan & live camera',
-                  'Live AI road scanner, Save Scan Frame and review workflow',
+                  'Camera, shutter and photo review',
                 ),
                 (
                   2,
@@ -1138,14 +1189,21 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _stopRealtime() async {
+  Future<void> _stopRealtime({bool notify = true}) async {
     _isRealtimeMode = false;
+    _isStartingCamera = false;
+    _isCapturingScan = false;
+    _scannerStartup.resumeOrCancel();
+    _previousAnalysis = _cameraFrames?.idle ?? _previousAnalysis;
+    _cameraFrames = null;
+    _liveCameraViewSize = null;
+    _livePreviewAspectRatio = null;
     _scanEpoch++;
     _liveExpiry?.cancel();
     _liveBuffer.clear();
     _detectionTimer?.cancel();
     _detectionTimer = null;
-    _cameraRecognitionsNotifier.value = null;
+    _livePreview.value = null;
     final controller = _cameraController;
     _cameraController = null;
     final previousDisposal = _cameraDisposal;
@@ -1163,54 +1221,57 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     }();
     _cameraDisposal = disposal;
     await disposal;
-    if (mounted) {
+    if (mounted && notify) {
       setState(() {});
     }
   }
 
-  Future<void> _initCamera() async {
+  void _prepareScanner() {
+    if (kIsWeb ||
+        _currentIndex != 1 ||
+        !_cameraForeground ||
+        _staticImage != null) {
+      return;
+    }
+    // Both calls share in-flight work with a quick tap on Open camera.
+    unawaited(_scannerStartup.find());
+    if (!_isModelLoaded) unawaited(_loadModel());
+  }
+
+  Future<void> _initCamera(int epoch) async {
+    final lens = await _scannerStartup.find();
     await _cameraDisposal;
-    final epoch = _scanEpoch;
-    if (!mounted || !_cameraForeground || _currentIndex != 1) return;
-    if (cameras.isEmpty && !kIsWeb) {
-      try {
-        cameras = await availableCameras();
-      } catch (e) {
-        print('Error querying available cameras: $e');
-        cameras = [];
+    await _scannerStartup.foreground;
+    if (lens == null || !_canScan(epoch)) return;
+    final controller = CameraController(
+      lens,
+      ResolutionPreset.medium,
+      enableAudio: false,
+    );
+    _cameraController = controller;
+    try {
+      await _scannerStartup.initialize(controller.initialize);
+    } catch (error) {
+      if (kDebugMode) debugPrint('Camera init error: $error');
+      if (identical(_cameraController, controller)) {
+        _cameraController = null;
+        try {
+          await controller.dispose();
+        } catch (_) {}
       }
     }
-    if (cameras.isEmpty) return;
-    try {
-      if (_cameraController != null) {
-        try {
-          if (_cameraController!.value.isStreamingImages) {
-            await _cameraController!.stopImageStream();
-          }
-          await _cameraController!.dispose();
-        } catch (_) {}
-        _cameraController = null;
-      }
-      if (!mounted || !_cameraForeground || epoch != _scanEpoch) return;
-      final controller = CameraController(
-        cameras[0],
-        ResolutionPreset.high,
-        enableAudio: false,
-      );
-      _cameraController = controller;
-      await controller.initialize();
-      if (!mounted ||
-          !_cameraForeground ||
-          epoch != _scanEpoch ||
-          !identical(_cameraController, controller)) {
-        // A pause or tab switch invalidated this startup while initialize awaited.
-        if (identical(_cameraController, controller)) await _stopRealtime();
-        return;
-      }
-      setState(() {});
-    } catch (e) {
-      print("Camera init error: $e");
-      _cameraController = null;
+  }
+
+  bool _canScan(int epoch) =>
+      mounted && _cameraForeground && _currentIndex == 1 && _scanEpoch == epoch;
+
+  void _releaseBackgroundModel() {
+    if (!_isModelLoaded || _isAnalyzingPhoto) return;
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _isModelLoaded = false;
+      unawaited(vision?.closeYoloModel());
     }
   }
 
@@ -1232,6 +1293,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         DpwhStandards.modelAsset,
       ]) {
         try {
+          if (!mounted) return;
           final split = model.endsWith('live_backbone.tflite');
           await const MethodChannel(
             'flutter_vision',
@@ -1247,234 +1309,175 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
             if (split)
               'headModelPath': 'assets/dpwh_thesis_optimized/live_head.tflite',
           });
-          if (mounted) setState(() => _isModelLoaded = true);
+          if (!mounted) return;
+          _isModelLoaded = true;
+          // Loading can finish after the app was already backgrounded.
+          _releaseBackgroundModel();
+          if (_isRealtimeMode) setState(() {});
           debugPrint(
-            '[YOLO] DPWH v3 YOLOv8s model loaded ($model) in ${loadWatch.elapsedMilliseconds} ms; four supported classes (slots 0..3).',
+            '[YOLO] ${DpwhStandards.modelId} model loaded ($model, gpu=$split) in ${loadWatch.elapsedMilliseconds} ms; four supported classes (slots 0..3).',
           );
           return;
         } catch (error) {
           debugPrint('[YOLO] Could not load $model: $error');
         }
       }
-      throw StateError('No compatible YOLOv8s road defect model could be loaded.');
+      throw StateError(
+        'No compatible YOLOv8s road defect model could be loaded.',
+      );
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Road defect model unavailable: $error'),
-            backgroundColor: AppDesign.danger,
-          ),
-        );
-      }
+      if (kDebugMode) debugPrint('[Scanner] Model unavailable: $error');
     }
   }
 
-  Future<void> _toggleRealtime({bool recovering = false}) async {
-    if (_scannerStarting || !_cameraForeground) return;
+  Future<void> _openCamera({bool recovering = false}) async {
+    if (_isStartingCamera ||
+        _isRealtimeMode ||
+        !_cameraForeground ||
+        _currentIndex != 1 ||
+        _staticImage != null) {
+      return;
+    }
     if (!recovering) _cameraRecoveryAttempted = false;
-    _scannerStarting = true;
-    try {
-      if (_isRealtimeMode) {
-        await _stopRealtime();
-      } else {
-        if (mounted) {
-          setState(() {
-            _isStartingCamera = true;
-            _cameraError = null;
-          });
-        }
-        final startupEpoch = _scanEpoch;
-        await Future.wait([
-          if (!_isModelLoaded && !kIsWeb) _loadModel(),
-          _initCamera(),
-        ]);
-        if (!mounted ||
-            !_cameraForeground ||
-            _currentIndex != 1 ||
-            startupEpoch != _scanEpoch) {
-          await _stopRealtime();
-          return;
-        }
-        if (!_isModelLoaded) {
-          if (mounted) {
-            setState(() {
-              _cameraError =
-                  'Road defect detection model could not be loaded on this device.';
-            });
-          }
-          return;
-        }
-        if (_cameraController == null ||
-            !_cameraController!.value.isInitialized) {
-          if (mounted) {
-            setState(() {
-              _cameraError =
-                  'Camera access is unavailable or denied. Allow camera permission in system settings, then tap Retry Live Scanner.';
-            });
-          }
-          return;
-        }
+    if (_tourController.activeTour == MobileTourId.scanner) {
+      _tourController.cancelWithoutCompleting();
+    }
+    final epoch = ++_scanEpoch;
+    setState(() {
+      _isStartingCamera = true;
+      _cameraError = null;
+    });
+    final watch = kDebugMode ? (Stopwatch()..start()) : null;
+    final modelReady = _loadModel();
+    await _initCamera(epoch);
+    if (!_canScan(epoch)) return;
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) {
+      setState(() {
+        _isStartingCamera = false;
+        _cameraError =
+            'Allow camera access in your phone settings, then try again.';
+      });
+      return;
+    }
+    // The viewfinder and manual shutter are usable even on a cold model load.
+    final frames = _cameraFrames = ScannerFrames<XFile>(controller.takePicture);
+    setState(() {
+      _isStartingCamera = false;
+      _isRealtimeMode = true;
+    });
+    unawaited(_maybeStartLiveScannerTour());
+    await WidgetsBinding.instance.endOfFrame;
+    if (!_canScan(epoch)) return;
+    if (kDebugMode) {
+      debugPrint('[Scanner] Preview ready in ${watch!.elapsedMilliseconds} ms');
+    }
+    await modelReady;
+    await _previousAnalysis;
+    if (!_canScan(epoch)) return;
+    if (!_isModelLoaded) {
+      _cameraError =
+          'The detector could not start. Try opening the camera again.';
+      await _stopRealtime();
+      return;
+    }
+    _startDetection(epoch, frames);
+  }
 
-        setState(() {
-          _isRealtimeMode = true;
-          _isStartingCamera = false;
-          _cameraError = null;
-          _staticImage = null;
-          _cameraRecognitionsNotifier.value = null;
-        });
-        if (_tourController.activeTour == MobileTourId.scanner) {
-          _tourController.cancelWithoutCompleting();
-        }
-        unawaited(_maybeStartLiveScannerTour());
-
-        final epoch = ++_scanEpoch;
-        _liveBuffer.clear();
-        _liveExpiry?.cancel();
-        // Drop ticks while inference runs or during cooldown; never queue old camera frames.
-        _detectionTimer?.cancel();
-        DateTime? lastCycleFinishedAt;
-        bool lastCycleHadDetections = false;
-        _detectionTimer = Timer.periodic(const Duration(milliseconds: 100), (
-          timer,
-        ) async {
-          if (epoch != _scanEpoch ||
-              !_isRealtimeMode ||
-              _cameraController == null) {
-            timer.cancel();
-            return;
-          }
-          if (!_cameraForeground || _isDetecting || _isCapturingScan) return;
-          if (lastCycleFinishedAt != null) {
-            final int cooldownMs = lastCycleHadDetections ? 350 : 550;
-            if (DateTime.now()
-                    .difference(lastCycleFinishedAt!)
-                    .inMilliseconds <
-                cooldownMs) {
-              return;
-            }
-          }
-          final controller = _cameraController!;
-          if (!controller.value.isInitialized ||
-              controller.value.isTakingPicture) {
-            return;
-          }
-          _isDetecting = true;
-          XFile? photo;
-          bool recoverCamera = false;
-          final cycleWatch = Stopwatch()..start();
-          final capturedAt = DateTime.now();
+  void _startDetection(int epoch, ScannerFrames<XFile> frames) {
+    bool active() => _canScan(epoch) && _isRealtimeMode;
+    Future<void> run() async {
+      if (!active()) return;
+      if (_isCapturingScan) {
+        _detectionTimer = Timer(const Duration(milliseconds: 200), run);
+        return;
+      }
+      final cycleWatch = kDebugMode ? (Stopwatch()..start()) : null;
+      final capturedAt = DateTime.now();
+      bool found = false;
+      try {
+        await frames.scan((photo) async {
           try {
-            photo = await controller.takePicture();
-            if (!mounted || !_cameraForeground || epoch != _scanEpoch) return;
-            final captureMs = cycleWatch.elapsedMilliseconds;
-            final stopwatch = Stopwatch()..start();
+            if (!active()) return;
+            final captureMs = cycleWatch?.elapsedMilliseconds;
             final bytes = await photo.readAsBytes();
+            if (!active()) return;
             final response = await _inferNativePhoto(bytes);
+            if (!active()) return;
             final imageWidth = response['width'] as int;
             final imageHeight = response['height'] as int;
-            final rawResult = (response['detections'] as List)
-                .map((d) => Map<String, dynamic>.from(d as Map))
-                .toList();
-            final result = _postProcessDetections(
-              rawResult,
+            List<Map<String, dynamic>> detections(
+              Map<String, dynamic> output,
+            ) => _postProcessDetections(
+              (output['detections'] as List)
+                  .map((d) => Map<String, dynamic>.from(d as Map))
+                  .toList(),
               imageWidth: imageWidth,
               imageHeight: imageHeight,
             );
-            lastCycleHadDetections = result.isNotEmpty;
-
-            debugPrint(
-              '[YOLO LIVE] processing=${stopwatch.elapsedMilliseconds} ms; capture=$captureMs ms; total=${cycleWatch.elapsedMilliseconds} ms; detailRetry=false; detections=${result.length}',
-            );
-            if (mounted && _isRealtimeMode && epoch == _scanEpoch) {
-              _liveBuffer.update(
-                bytes,
-                imageWidth,
-                imageHeight,
-                result,
-                DateTime.now(),
-                capturedAt: capturedAt,
-              );
-              _publishLiveSnapshot(epoch);
-              debugPrint(
-                '[YOLO TRACK] active=${_liveBuffer.activeCount(DateTime.now())}; '
-                'ids=${_liveBuffer.current(DateTime.now())?.detections.map((d) => d['trackId']).toList()}; '
-                'held=${_liveBuffer.isHeld}',
-              );
-              if (kDebugMode && result.isNotEmpty) {
-                print('[YOLO LIVE] ${result.length} detections: $result');
-              }
+            var result = detections(response);
+            if (result.isEmpty) {
+              final detail = await _inferNativePhoto(bytes, detailPass: true);
+              if (!active()) return;
+              result = detections(detail);
             }
-          } catch (e) {
-            print('[YOLO LIVE ERROR] $e');
-            timer.cancel();
-            final cameraUnbound =
-                e is CameraException &&
-                '${e.code} ${e.description}'.toLowerCase().contains(
-                  'not bound to a valid camera',
-                );
-            recoverCamera =
-                cameraUnbound &&
-                !_cameraRecoveryAttempted &&
-                mounted &&
-                _cameraForeground &&
-                _currentIndex == 1 &&
-                epoch == _scanEpoch;
-            if (recoverCamera) _cameraRecoveryAttempted = true;
-            if (!recoverCamera && mounted && epoch == _scanEpoch) {
-              setState(() => _isRealtimeMode = false);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    e is CameraException
-                        ? 'Camera disconnected. Tap Retry to reopen the scanner.'
-                        : 'Scanning stopped because inference failed: $e',
-                  ),
-                  duration: const Duration(seconds: 10),
-                  action: SnackBarAction(
-                    label: 'Retry',
-                    onPressed: _toggleRealtime,
-                  ),
-                ),
+            found = result.isNotEmpty;
+            _liveBuffer.update(
+              bytes,
+              imageWidth,
+              imageHeight,
+              result,
+              DateTime.now(),
+              capturedAt: capturedAt,
+            );
+            _publishLiveSnapshot(epoch);
+            if (kDebugMode) {
+              debugPrint(
+                '[Scanner] Capture ${captureMs}ms, cycle ${cycleWatch!.elapsedMilliseconds}ms, ${result.length} detections',
               );
             }
           } finally {
-            // Clean up the temp photo file
-            if (photo != null) {
-              try {
-                await File(photo.path).delete();
-              } catch (_) {}
-            }
-            lastCycleFinishedAt = DateTime.now();
-            _isDetecting = false;
-          }
-          if (recoverCamera &&
-              mounted &&
-              _cameraForeground &&
-              epoch == _scanEpoch) {
-            await _stopRealtime();
-            if (mounted && _cameraForeground && _currentIndex == 1) {
-              await _toggleRealtime(recovering: true);
-            }
+            try {
+              await File(photo.path).delete();
+            } catch (_) {}
           }
         });
+      } catch (error) {
+        if (!active()) return;
+        if (kDebugMode) debugPrint('[Scanner] Frame failed: $error');
+        final recover =
+            error is CameraException &&
+            '${error.code} ${error.description}'.toLowerCase().contains(
+              'not bound to a valid camera',
+            ) &&
+            !_cameraRecoveryAttempted;
+        if (recover) {
+          _cameraRecoveryAttempted = true;
+        } else {
+          _cameraError = 'Scanning stopped. Try opening the camera again.';
+        }
+        await _stopRealtime();
+        if (recover && mounted && _currentIndex == 1 && _cameraForeground) {
+          await _openCamera(recovering: true);
+        }
+        return;
       }
-    } finally {
-      _scannerStarting = false;
-      if (mounted && _isStartingCamera) {
-        setState(() => _isStartingCamera = false);
+      // Schedule only after the current capture, inference and cleanup finish.
+      if (active()) {
+        _detectionTimer = Timer(Duration(milliseconds: found ? 200 : 300), run);
       }
     }
+
+    _detectionTimer = Timer(const Duration(milliseconds: 100), run);
   }
 
   void _publishLiveSnapshot(int epoch) {
     final now = DateTime.now();
     _liveBuffer.expire(now);
     final snapshot = _liveBuffer.current(now);
-    _cameraRecognitionsNotifier.value =
-        DpwhStandards.remapDetectionsForPerspective(
-          List.of(snapshot?.detections ?? []),
-          swapLongitudinalTransverse: _shouldSwapCrackOrientation(),
-        );
+    _livePreview.value = snapshot == null
+        ? null
+        : (frame: snapshot, held: _liveBuffer.isHeld);
     _liveExpiry?.cancel();
     final remaining = _liveBuffer.untilExpiry(now);
     if (remaining != null) {
@@ -1503,144 +1506,84 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _captureFromStream() async {
-    if (!_isRealtimeMode || _isCapturingScan) return;
-    _isCapturingScan = true;
-    final Size? captureViewSize = _liveCameraViewSize;
-    final double? capturePreviewAspect = _livePreviewAspectRatio;
+    final frames = _cameraFrames;
+    if (!_isRealtimeMode || _isCapturingScan || frames == null) return;
+    setState(() => _isCapturingScan = true);
+    unawaited(HapticFeedback.mediumImpact());
+    final captureViewSize = _liveCameraViewSize;
+    final capturePreviewAspect = _livePreviewAspectRatio;
+    final snapshot = _liveBuffer.current(DateTime.now());
+    final epoch = ++_scanEpoch;
+    _detectionTimer?.cancel();
+    _liveExpiry?.cancel();
     try {
-      final snapshot = _liveBuffer.current(DateTime.now());
+      late File file;
+      List<Map<String, dynamic>>? detections;
+      int width = 0;
+      int height = 0;
       if (snapshot != null) {
-        try {
-          final directory = await getTemporaryDirectory();
-          Uint8List outBytes = snapshot.bytes;
-          int outWidth = snapshot.width;
-          int outHeight = snapshot.height;
-          List<Map<String, dynamic>> outDetections = snapshot.detections;
-          String ext = 'jpg';
+        final directory = await getTemporaryDirectory();
+        Uint8List outBytes = snapshot.bytes;
+        width = snapshot.width;
+        height = snapshot.height;
+        List<Map<String, dynamic>> outDetections = snapshot.detections;
+        String ext = 'jpg';
 
-          if (snapshot.detections.isNotEmpty ||
-              (captureViewSize != null &&
-                  captureViewSize.width > 0 &&
-                  captureViewSize.height > 0)) {
-            try {
-              final cropped = snapshot.detections.isNotEmpty
-                  ? await cropImageBytesToHazardRegion(
-                      snapshot.bytes,
-                      detections: snapshot.detections,
-                      detectionImageWidth: snapshot.width,
-                      detectionImageHeight: snapshot.height,
-                      fallbackViewSize: captureViewSize,
-                      fallbackPreviewAspectRatio: capturePreviewAspect,
-                    )
-                  : await cropImageBytesToVisibleScan(
-                      snapshot.bytes,
-                      viewSize: captureViewSize!,
-                      previewAspectRatio: capturePreviewAspect,
-                    );
-              outBytes = cropped.bytes;
-              outWidth = cropped.width;
-              outHeight = cropped.height;
-              outDetections = remapDetectionsToCropRect(
-                snapshot.detections,
-                cropRect: cropped.cropRect,
-                sourceWidth: cropped.sourceWidth,
-                sourceHeight: cropped.sourceHeight,
-                detectionImageWidth: snapshot.width,
-                detectionImageHeight: snapshot.height,
-                outputWidth: cropped.width,
-                outputHeight: cropped.height,
-              );
-              ext = 'png';
-            } catch (e) {
-              debugPrint('[YOLO CAPTURE] Crop failed, using raw frame: $e');
-            }
-          }
-
-          final file = File(
-            p.join(
-              directory.path,
-              'roadsense_scan_${DateTime.now().microsecondsSinceEpoch}.$ext',
-            ),
-          );
-          await file.writeAsBytes(outBytes, flush: true);
-          debugPrint(
-            '[YOLO CAPTURE] saved analyzed frame ${snapshot.detectedAt.toIso8601String()}; '
-            'detections=${outDetections.length}; size=${outWidth}x$outHeight; ageMs=${DateTime.now().difference(snapshot.detectedAt).inMilliseconds}',
-          );
-          if (!mounted) return;
-          await _stopRealtime();
-          if (!mounted) return;
-          _reportNoteController.clear();
-          setState(() {
-            _staticImage = file;
-            _staticImageWidth = outWidth;
-            _staticImageHeight = outHeight;
-            _staticRecognitions = DpwhStandards.remapDetectionsForPerspective(
-              outDetections,
-              swapLongitudinalTransverse: _shouldSwapCrackOrientation(),
+        if (snapshot.detections.isNotEmpty ||
+            (captureViewSize != null &&
+                captureViewSize.width > 0 &&
+                captureViewSize.height > 0)) {
+          try {
+            final cropped = snapshot.detections.isNotEmpty
+                ? await cropImageBytesToHazardRegion(
+                    snapshot.bytes,
+                    detections: snapshot.detections,
+                    detectionImageWidth: snapshot.width,
+                    detectionImageHeight: snapshot.height,
+                    fallbackViewSize: captureViewSize,
+                    fallbackPreviewAspectRatio: capturePreviewAspect,
+                  )
+                : await cropImageBytesToVisibleScan(
+                    snapshot.bytes,
+                    viewSize: captureViewSize!,
+                    previewAspectRatio: capturePreviewAspect,
+                  );
+            outBytes = cropped.bytes;
+            width = cropped.width;
+            height = cropped.height;
+            outDetections = remapDetectionsToCropRect(
+              snapshot.detections,
+              cropRect: cropped.cropRect,
+              sourceWidth: cropped.sourceWidth,
+              sourceHeight: cropped.sourceHeight,
+              detectionImageWidth: snapshot.width,
+              detectionImageHeight: snapshot.height,
+              outputWidth: cropped.width,
+              outputHeight: cropped.height,
             );
-            _photoDetectionError = null;
-          });
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Saved the detected scan frame. Review it before submitting.',
-              ),
-            ),
-          );
-          if (_tourController.activeTour == MobileTourId.liveScanner) {
-            _tourController.cancelWithoutCompleting();
+            ext = 'png';
+          } catch (e) {
+            debugPrint('[YOLO CAPTURE] Crop failed, using raw frame: $e');
           }
-          _maybeStartReviewTour();
-        } catch (error) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Could not save the scan image. Please try again.',
-                ),
-              ),
-            );
-          }
-        } finally {
-          _isCapturingScan = false;
         }
-        return;
-      }
-      if (_cameraController == null ||
-          !_cameraController!.value.isInitialized) {
-        return;
-      }
-      HapticFeedback.mediumImpact();
 
-      // Keep scanning if capture must be retried while inference is busy.
-      int waits = 0;
-      while (_isDetecting && waits < 10) {
-        await Future.delayed(const Duration(milliseconds: 100));
-        waits++;
-      }
-      if (_isDetecting) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Finishing the current scan. Tap capture again shortly.',
-              ),
-            ),
-          );
-        }
-        return;
-      }
-
-      if (!mounted || !_isRealtimeMode || _cameraController == null) return;
-      _detectionTimer?.cancel();
-      _detectionTimer = null;
-      _scanEpoch++;
-      try {
-        final XFile photo = await _cameraController!.takePicture();
-        await _stopRealtime();
-
+        file = File(
+          p.join(
+            directory.path,
+            'roadsense_scan_${DateTime.now().microsecondsSinceEpoch}.$ext',
+          ),
+        );
+        await file.writeAsBytes(outBytes);
+        detections = outDetections;
+      } else {
+        // The shutter can claim a pending exposure or take a new one while
+        // inference on a previous photo is still running.
+        final photo = await frames.capture();
         File imageFile = File(photo.path);
+        if (!_canScan(epoch)) {
+          unawaited(_discardCapture(imageFile));
+          return;
+        }
         if (captureViewSize != null &&
             captureViewSize.width > 0 &&
             captureViewSize.height > 0) {
@@ -1658,7 +1601,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                 'roadsense_scan_${DateTime.now().microsecondsSinceEpoch}.png',
               ),
             );
-            await croppedFile.writeAsBytes(cropped.bytes, flush: true);
+            await croppedFile.writeAsBytes(cropped.bytes);
             try {
               await imageFile.delete();
             } catch (_) {}
@@ -1669,41 +1612,63 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
             );
           }
         }
-
-        if (mounted) {
-          _reportNoteController.clear();
-          setState(() {
-            _staticImage = imageFile;
-            _staticRecognitions = null;
-            _photoDetectionError = null;
-          });
-        }
-
-        await _detectPotholeOnStatic(imageFile.path);
-      } catch (e) {
-        print('[YOLO] Capture error: $e');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Failed to capture photo: $e'),
-              backgroundColor: AppDesign.danger,
-            ),
-          );
-        }
+        file = imageFile;
+      }
+      if (!_canScan(epoch)) {
+        unawaited(_discardCapture(file));
+        return;
+      }
+      // Release hardware in parallel with review. Reopening awaits disposal.
+      unawaited(_stopRealtime(notify: false));
+      if (_tourController.activeTour == MobileTourId.liveScanner) {
+        _tourController.cancelWithoutCompleting();
+      }
+      _reportNoteController.clear();
+      setState(() {
+        _staticImage = file;
+        _staticImageWidth = width;
+        _staticImageHeight = height;
+        _enteredStreet = '';
+        _photoLocation = _locatePhoto();
+        _staticRecognitions = detections;
+        _photoDetectionError = null;
+        _isCapturingScan = false;
+      });
+      if (detections == null) {
+        _previousAnalysis = _detectPotholeOnStatic(
+          file.path,
+          _previousAnalysis,
+        );
+      } else {
+        unawaited(_maybeStartReviewTour());
+      }
+    } catch (error) {
+      if (kDebugMode) debugPrint('[Scanner] Capture failed: $error');
+      if (_canScan(epoch)) {
+        _cameraError =
+            'Could not save the photo. Try opening the camera again.';
+        await _stopRealtime();
       }
     } finally {
-      _isCapturingScan = false;
+      if (mounted && epoch == _scanEpoch && _isCapturingScan) {
+        setState(() => _isCapturingScan = false);
+      }
     }
   }
 
-  Future<void> _detectPotholeOnStatic(String imagePath) async {
-    if (_isAnalyzingPhoto) return;
+  Future<void> _detectPotholeOnStatic(
+    String imagePath,
+    Future<void>? previous,
+  ) async {
+    bool current() => mounted && _staticImage?.path == imagePath;
     setState(() {
       _isAnalyzingPhoto = true;
       _photoDetectionError = null;
       _staticRecognitions = null;
     });
     try {
+      await previous;
+      if (!current()) return;
       if (!_isModelLoaded) {
         await _loadModel();
       }
@@ -1711,7 +1676,9 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         throw StateError('Model could not load. Please try again.');
       }
       final bytes = await File(imagePath).readAsBytes();
+      if (!current()) return;
       final full = await _inferNativePhoto(bytes);
+      if (!current()) return;
       final detail = await _inferNativePhoto(bytes, detailPass: true);
       final imageWidth = full['width'] as int,
           imageHeight = full['height'] as int;
@@ -1726,37 +1693,26 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
           imageHeight: imageHeight,
         ),
       );
-      if (mounted) {
+      if (current()) {
         setState(() {
           _staticImageWidth = imageWidth;
           _staticImageHeight = imageHeight;
-        });
-      }
-
-      print("[YOLO STATIC] ${result.length} road defects detected: $result");
-
-      if (mounted) {
-        setState(() {
-          _staticRecognitions = DpwhStandards.remapDetectionsForPerspective(
-            result,
-            swapLongitudinalTransverse: _isSideOfRoadView,
-          );
+          _staticRecognitions = result;
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (current()) {
         setState(
           () => _photoDetectionError =
               'Could not analyze this photo. Retake it and try again.',
         );
       }
-      debugPrint('Photo inference failed: $e');
+      if (kDebugMode) debugPrint('Photo inference failed: $e');
     } finally {
-      if (mounted) {
+      if (current()) {
         setState(() => _isAnalyzingPhoto = false);
-        if (_staticImage != null) {
-          _maybeStartReviewTour();
-        }
+        _releaseBackgroundModel();
+        unawaited(_maybeStartReviewTour());
       }
     }
   }
@@ -1816,55 +1772,80 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     return 'low';
   }
 
-  /// Robust location getter that checks permissions and falls back to last known position
-  Future<Position?> _getCurrentLocation() async {
-    try {
-      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) {
-        return await Geolocator.getLastKnownPosition();
-      }
-
-      LocationPermission permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-        if (permission == LocationPermission.denied ||
-            permission == LocationPermission.deniedForever) {
-          return await Geolocator.getLastKnownPosition();
-        }
-      }
-
-      if (permission == LocationPermission.deniedForever) {
-        return await Geolocator.getLastKnownPosition();
-      }
-
-      try {
-        return await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 4),
-          ),
-        );
-      } catch (_) {
-        final lastKnown = await Geolocator.getLastKnownPosition();
-        if (lastKnown != null) return lastKnown;
-        return await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.low,
-            timeLimit: Duration(seconds: 3),
-          ),
-        );
-      }
-    } catch (e) {
-      print('Location fetch error: $e');
-      try {
-        return await Geolocator.getLastKnownPosition();
-      } catch (_) {
-        return null;
-      }
+  Future<(Position?, LguLocationInfo?)> _locatePhoto() async {
+    final position = await _getCurrentLocation();
+    if (position == null || !usablePhotoPosition(position, DateTime.now())) {
+      return (null, null);
     }
+    if (_isOffline) return (position, null);
+    final address = await CloudService.instance.reverseGeocodeLgu(
+      LatLng(position.latitude, position.longitude),
+    );
+    return (position, address);
   }
 
-  Future<void> _retryPendingReports({String? targetId}) async {
+  Future<Position?> _getCurrentLocation() async {
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) return null;
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        return null;
+      }
+      try {
+        final position = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            timeLimit: Duration(seconds: 5),
+          ),
+        );
+        if (usablePhotoPosition(position, DateTime.now())) return position;
+      } catch (_) {
+        // A recently recorded map fix is useful when the one-shot request times out.
+      }
+      final cached = await Geolocator.getLastKnownPosition();
+      if (cached != null && usablePhotoPosition(cached, DateTime.now())) {
+        return cached;
+      }
+    } catch (error) {
+      if (kDebugMode) debugPrint('Location fetch error: $error');
+    }
+    return null;
+  }
+
+  // Resume and permission callbacks should not independently flush the
+  // entire queue. Defer an outstanding request until the scanner is idle.
+  bool get _canAutoSync =>
+      mounted &&
+      !_isOffline &&
+      _cameraForeground &&
+      _currentIndex != 1 &&
+      !_isSending;
+
+  void _syncPendingIfDue() {
+    if (!_syncDue || !_canAutoSync || !_connectivityKnown) return;
+    _syncDue = false;
+    unawaited(_retryPendingReports(automatic: true));
+  }
+
+  void _schedulePendingUploads() {
+    _pendingUploadTimer?.cancel();
+    _pendingUploadTimer = Timer.periodic(DataSaver.instance.retryInterval, (_) {
+      _syncDue = true;
+      // Fall back to a scheduled retry if the connectivity plugin did not
+      // deliver an initial event on this device.
+      _connectivityKnown = true;
+      _syncPendingIfDue();
+    });
+  }
+
+  Future<void> _retryPendingReports({
+    String? targetId,
+    bool automatic = false,
+  }) async {
     final service = CloudService.instance;
     final uid = service.currentUser?.uid;
     if (uid == null) return;
@@ -1875,14 +1856,18 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         (item) => syncQueuedReportPayload(
           queue: queue,
           item: item,
-          uploadImage: (bytes, {required String reportId}) {
+          uploadImage: (bytes, {required String reportId}) async {
+            final photo = await reportUploadBytes(
+              bytes,
+              saveData: DataSaver.instance.value,
+            );
             if (service.currentUser?.uid != uid) {
               throw ReportUploadException(
                 category: ReportUploadErrorCategory.authentication,
                 message: 'Account changed. Sign in again to retry upload.',
               );
             }
-            return service.uploadReportImage(bytes, reportId: reportId);
+            return service.uploadReportImage(photo, reportId: reportId);
           },
           saveReport: (reportId, data, imageUrl) async {
             if (service.currentUser?.uid != uid) {
@@ -1916,11 +1901,22 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
               city: data['city'] as String?,
               province: data['province'] as String?,
               formattedAddress: data['formattedAddress'] as String?,
+              roadName: data['roadName'] as String?,
               note: data['note'] as String?,
+              imageDHash: data['imageDHash'] as String?,
+              gpsAccuracyMeters:
+                  (data['gpsAccuracyMeters'] as num?)?.toDouble(),
             );
           },
         ),
         targetId: targetId,
+        canContinue: automatic
+            ? () {
+                final allowed = _canAutoSync && service.currentUser?.uid == uid;
+                if (!allowed) _syncDue = true;
+                return allowed;
+              }
+            : null,
       );
     } catch (error) {
       final classified = classifyUploadError(error);
@@ -1942,20 +1938,42 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       );
       return;
     }
-    final verified = await showEmailVerificationRequiredDialog(
-      context,
-      isDark: AppSettings.instance.isDarkMode,
-    );
-    if (!verified || !mounted) return;
-    final submittingUid = CloudService.instance.currentUser?.uid;
+    // Lock the reviewed frame before the first await, including verification.
+    File? annotation;
+    final capture = _staticImage!;
     setState(() => _isSending = true);
-
     try {
+      final service = CloudService.instance;
+      final submittingUser = service.currentUser;
+      final submittingUid = submittingUser?.uid;
+      if (submittingUser == null) throw StateError('Sign in to save a report.');
+      final saveLocally = _isOffline;
+      if (saveLocally) {
+        // Local queue only. The upload service verifies the account again.
+        if (!submittingUser.emailVerified &&
+            !service.isGoogleAuthUser(submittingUser)) {
+          throw StateError('Connect to verify your account before saving.');
+        }
+      } else {
+        final verified = await showEmailVerificationRequiredDialog(
+          context,
+          isDark: AppSettings.instance.isDarkMode,
+        );
+        if (!verified || !mounted) return;
+      }
+
       // 1. Obtain GPS Location
-      Position? position = await _getCurrentLocation();
+      var location = await (_photoLocation ??= _locatePhoto());
+      if (!mounted) return;
+      if (location.$1 == null) {
+        setState(() => _photoLocation = _locatePhoto());
+        location = await _photoLocation!;
+      }
+      if (!mounted) return;
+      final (position, lguInfo) = location;
       if (position == null) {
         throw StateError(
-          'A GPS location is required before submitting a road report. Enable location access and retry.',
+          'A recent GPS location is required. Stay near the damage and tap Retry GPS.',
         );
       }
       final LatLng loc = LatLng(position.latitude, position.longitude);
@@ -1965,14 +1983,17 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       String savedPath;
       try {
         savedPath = await _saveAnnotatedImage(
-          imageFile: _staticImage!,
+          imageFile: capture,
           detections: detections,
           imgWidth: _staticImageWidth > 0 ? _staticImageWidth : 640,
           imgHeight: _staticImageHeight > 0 ? _staticImageHeight : 640,
         );
+        annotation = File(savedPath);
       } catch (e) {
-        print("Annotated image save error, using original photo: $e");
-        savedPath = _staticImage!.path;
+        if (kDebugMode) {
+          debugPrint("Annotated image save error, using original photo: $e");
+        }
+        savedPath = capture.path;
       }
 
       // 4. Save pothole report to Firestore
@@ -1997,39 +2018,12 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
             topDet = det;
           }
         }
-        primaryClass = DpwhStandards.classify(topDet['tag'] as String?);
+        primaryClass = DpwhStandards.activeClassForDetection(topDet)!;
       }
 
-      final List<Map<String, dynamic>> parsedDetections = detections.map((det) {
-        if (!det.containsKey('box')) return <String, dynamic>{};
-        final box = det['box'] as List<dynamic>;
-        final left = (box[0] as num).toDouble();
-        final top = (box[1] as num).toDouble();
-        final right = (box[2] as num).toDouble();
-        final bottom = (box[3] as num).toDouble();
-        final conf = box.length > 4 ? (box[4] as num).toDouble() : 0.0;
-        final rawTag = det['tag'] as String? ?? '';
-        final defectClass = DpwhStandards.classify(rawTag);
-        final sev = DpwhStandards.evaluateSeverity(det, frameArea);
-        return {
-          'classId': defectClass.classId,
-          'className': defectClass.name,
-          'rawTag': rawTag,
-          'dpwhCode': defectClass.code,
-          'defectType': defectClass.name,
-          'severity': sev,
-          'confidence': conf,
-          'responseTime': defectClass.responseTime,
-          'correctiveMeasure': defectClass.correctiveMeasure,
-          'unit': defectClass.unit,
-          'box': [left, top, right, bottom],
-        };
-      }).toList();
-
-      LguLocationInfo? lguInfo;
-      try {
-        lguInfo = await CloudService.instance.reverseGeocodeLgu(loc);
-      } catch (_) {}
+      final parsedDetections = [
+        for (final detection in detections) reportDetection(detection, frameArea),
+      ];
 
       final user = CloudService.instance.currentUser;
       if (user == null) throw StateError('Sign in before submitting a report.');
@@ -2038,11 +2032,23 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
           'Account changed. Please retry from your own account.',
         );
       }
+      String? imageDHash;
+      try {
+        final photoBytes = await File(savedPath).readAsBytes();
+        imageDHash = await computeImageDHashHex(photoBytes);
+      } catch (_) {}
+
       final queue = await _pendingReports;
+      if (!mounted || service.currentUser?.uid != submittingUid) return;
       final noteText = _reportNoteController.text.trim();
+      final street = _enteredStreet.trim().isNotEmpty
+          ? _enteredStreet.trim()
+          : lguInfo?.roadName ?? '';
       final queuedId = await queue.enqueue(user.uid, savedPath, {
         'latitude': loc.latitude,
         'longitude': loc.longitude,
+        if (position.accuracy.isFinite && position.accuracy >= 0)
+          'gpsAccuracyMeters': position.accuracy,
         'overallSeverity': overallSeverity,
         'potholeCount': potholeCount,
         'primaryDpwhCode': primaryClass.code,
@@ -2054,20 +2060,27 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         'city': lguInfo?.city,
         'province': lguInfo?.province,
         'formattedAddress': lguInfo?.formattedAddress,
+        if (street.isNotEmpty) 'roadName': street,
         if (noteText.isNotEmpty) 'note': noteText,
+        'imageDHash': ?imageDHash,
       });
-      await _retryPendingReports();
+      if (saveLocally || _isOffline) {
+        _syncDue = true;
+      } else {
+        await _retryPendingReports(
+          targetId: DataSaver.instance.value ? queuedId : null,
+        );
+      }
       final pendingRecord = await queue.getById(
         queuedId,
         expectedUid: user.uid,
       );
 
       if (mounted) {
-        _reportNoteController.clear();
+        // The queue owns a separate copy after enqueue succeeds.
         setState(() {
           _isSending = false;
-          _staticImage = null;
-          _staticRecognitions = null;
+          _clearReview();
           _currentIndex = 0;
         });
 
@@ -2099,7 +2112,6 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
         '[UPLOAD] Error in _sendToMap (${classified.category.name}): ${classified.message}',
       );
       if (mounted) {
-        setState(() => _isSending = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Upload failed: ${classified.message}'),
@@ -2108,6 +2120,12 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
           ),
         );
       }
+    } finally {
+      // Only the queue retains an annotated copy while an upload is pending.
+      unawaited(_discardCapture(annotation));
+      if (!mounted) unawaited(_discardCapture(capture));
+      if (mounted && _isSending) setState(() => _isSending = false);
+      _syncPendingIfDue();
     }
   }
 
@@ -2217,9 +2235,7 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       );
       final pngBytes = byteData!.buffer.asUint8List();
 
-      final appDir = await getApplicationDocumentsDirectory();
-      final potholeDir = Directory(p.join(appDir.path, 'potholes'));
-      if (!potholeDir.existsSync()) potholeDir.createSync();
+      final potholeDir = await getTemporaryDirectory();
       final savedPath = p.join(
         potholeDir.path,
         'pothole_${DateTime.now().millisecondsSinceEpoch}.png',
@@ -2239,12 +2255,17 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _connectivitySubscription?.cancel();
     _tourController.dispose();
+    _scanEpoch++;
+    _scannerStartup.resumeOrCancel();
+    _livePreview.dispose();
     _liveExpiry?.cancel();
     _liveBuffer.clear();
+    DataSaver.instance.removeListener(_schedulePendingUploads);
     _pendingUploadTimer?.cancel();
     _potholeSubscription?.cancel();
     _userPotholeSubscription?.cancel();
     _detectionTimer?.cancel();
+    if (!_isSending) unawaited(_discardCapture(_staticImage));
     _reportNoteController.dispose();
     _flutterTts.stop();
     vision?.closeYoloModel();
@@ -2265,12 +2286,8 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     if (crop.width <= 0 || crop.height <= 0) return const [];
     final sx = size.width / crop.width;
     final sy = size.height / crop.height;
-    final detections = DpwhStandards.remapDetectionsForPerspective(
-      snapshot.detections,
-      swapLongitudinalTransverse: _shouldSwapCrackOrientation(),
-    );
     return [
-      for (final detection in detections)
+      for (final detection in snapshot.detections)
         ..._liveDetectionBox(size, detection, crop, sx, sy),
     ];
   }
@@ -2498,6 +2515,234 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _discardCapture(File? file) async {
+    if (file == null) return;
+    try {
+      await FileImage(file).evict();
+      await file.delete();
+    } on FileSystemException {
+      // The OS can already have reclaimed the temporary capture.
+    }
+  }
+
+  void _clearReview() {
+    unawaited(_discardCapture(_staticImage));
+    _reportNoteController.clear();
+    _staticImage = null;
+    _staticRecognitions = null;
+    _photoDetectionError = null;
+    _photoLocation = null;
+    _enteredStreet = '';
+    _isAnalyzingPhoto = false;
+  }
+
+  void _closeScanner() {
+    if (_isSending || _isCapturingScan) return;
+    if (_tourController.isRunning) _tourController.cancelWithoutCompleting();
+    if (_isRealtimeMode || _isStartingCamera) unawaited(_stopRealtime());
+    setState(() {
+      _clearReview();
+      _cameraError = null;
+      _currentIndex = 0;
+    });
+    _syncPendingIfDue();
+  }
+
+  void _retake() {
+    if (_tourController.isRunning) _tourController.cancelWithoutCompleting();
+    setState(_clearReview);
+    unawaited(_openCamera());
+  }
+
+  Widget _buildScanner() {
+    final file = _staticImage;
+    if (file != null) {
+      return ScannerReviewView(
+        summaryKey: _tourReviewSummaryKey,
+        submitKey: _tourReviewSubmitKey,
+        retakeKey: _tourReviewRetakeKey,
+        analyzing: _isAnalyzingPhoto,
+        offline: _isOffline,
+        sending: _isSending,
+        error: _photoDetectionError,
+        detections: _staticRecognitions ?? const [],
+        onClose: _closeScanner,
+        onZoom: () => _zoomPhoto(file),
+        onRetake: _retake,
+        onSubmit: _sendToMap,
+        location: _reviewLocation(file),
+        photo: LayoutBuilder(
+          builder: (context, box) => Stack(
+            fit: StackFit.expand,
+            children: [
+              Image.file(file, fit: BoxFit.contain, excludeFromSemantics: true),
+              ...displayBoxesForStatic(box.biggest, _staticRecognitions),
+            ],
+          ),
+        ),
+      );
+    }
+    final controller = _cameraController;
+    if (!_isRealtimeMode || controller == null) {
+      return ScannerStartView(
+        startKey: _tourScannerStartKey,
+        closeKey: _tourScannerCloseKey,
+        onStart: _openCamera,
+        onClose: _closeScanner,
+        starting: _isStartingCamera,
+        error: _cameraError,
+      );
+    }
+
+    return ValueListenableBuilder(
+      valueListenable: _livePreview,
+      child: RepaintBoundary(child: CameraPreview(controller)),
+      builder: (context, value, camera) {
+        final frame = value?.frame;
+        final held = value?.held ?? false;
+        return ScannerLiveView(
+          closeKey: _tourScannerCloseKey,
+          captureKey: _tourScannerCaptureKey,
+          onClose: _closeScanner,
+          onCapture: _captureFromStream,
+          busy: _isCapturingScan,
+          preparing: !_isModelLoaded,
+          count: frame?.detections.length ?? 0,
+          held: held,
+          viewfinder: LayoutBuilder(
+            builder: (context, box) {
+              _liveCameraViewSize = box.biggest;
+              final aspect = _livePreviewAspectRatio =
+                  _cameraPreviewDisplayAspectRatio(controller);
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  ClipRect(
+                    child: FittedBox(
+                      fit: BoxFit.cover,
+                      child: SizedBox(
+                        width: aspect * 1000,
+                        height: 1000,
+                        child: camera,
+                      ),
+                    ),
+                  ),
+                  if (frame != null && !held)
+                    ..._liveDetectionBoxes(box.biggest, frame),
+                ],
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _reviewLocation(File file) {
+    return FutureBuilder<(Position?, LguLocationInfo?)>(
+      key: ValueKey(file.path),
+      future: _photoLocation,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Text('Finding location…');
+        }
+        final position = snapshot.data?.$1;
+        final address = snapshot.data?.$2;
+        final accuracy = position == null
+            ? (label: 'GPS unavailable', warning: true)
+            : gpsReading(position.accuracy);
+        final dark = Theme.of(context).brightness == Brightness.dark;
+        final color = accuracy.warning
+            ? (dark ? const Color(0xffffdc94) : const Color(0xff873600))
+            : AppDesign.textSecondary(dark);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (address != null && address.roadName.isNotEmpty)
+              Text(
+                [
+                  address.roadName,
+                  if (address.barangay.isNotEmpty &&
+                      !address.barangay.startsWith('Unspecified'))
+                    address.barangay,
+                ].join(' · '),
+              )
+            else
+              TextFormField(
+                initialValue: _enteredStreet,
+                enabled: !_isSending,
+                maxLength: 256,
+                decoration: const InputDecoration(
+                  labelText: 'Street name (optional)',
+                  counterText: '',
+                ),
+                onChanged: (value) => _enteredStreet = value,
+              ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Icon(
+                  accuracy.warning
+                      ? Icons.gps_not_fixed_rounded
+                      : Icons.gps_fixed_rounded,
+                  size: 18,
+                  color: color,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(accuracy.label, style: TextStyle(color: color)),
+                ),
+                if (accuracy.warning)
+                  TextButton(
+                    onPressed: _isSending
+                        ? null
+                        : () => setState(() => _photoLocation = _locatePhoto()),
+                    child: const Text('Retry GPS'),
+                  ),
+              ],
+            ),
+            if (accuracy.warning)
+              const Text(
+                'Stay near the damage and retry with a clear view of the sky.',
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<void> _zoomPhoto(File file) => showDialog<void>(
+    context: context,
+    builder: (context) => Dialog.fullscreen(
+      backgroundColor: Colors.black,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          InteractiveViewer(
+            minScale: 1,
+            maxScale: 5,
+            child: Image.file(file, fit: BoxFit.contain),
+          ),
+          Align(
+            alignment: Alignment.topRight,
+            child: SafeArea(
+              minimum: const EdgeInsets.all(8),
+              child: IconButton.filled(
+                tooltip: 'Close photo',
+                style: IconButton.styleFrom(
+                  backgroundColor: Colors.black54,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () => Navigator.of(context).pop(),
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     if (kIsWeb) {
@@ -2547,1184 +2792,6 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
 
     final disableAnimations =
         MediaQuery.maybeOf(context)?.disableAnimations ?? false;
-    final bool appDark = Theme.of(context).brightness == Brightness.dark;
-    final bool scannerDark = appDark;
-    final String scannerTitle = _isRealtimeMode
-        ? 'Live Scanner'
-        : (_staticImage != null
-              ? 'Capture Review'
-              : (_isStartingCamera
-                    ? 'Starting Camera'
-                    : (_cameraError != null
-                          ? 'Camera Unavailable'
-                          : 'Road Scanner')));
-
-    Widget scannerOverlay = Theme(
-      data: AppDesign.buildTheme(isDark: scannerDark),
-      child: Container(
-        color: AppDesign.bg(scannerDark),
-        child: SafeArea(
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 14, 8),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Row(
-                        children: [
-                          RoadSenseLogo(size: 28, isDarkOverride: scannerDark),
-                          const SizedBox(width: 10),
-                          Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: _isRealtimeMode
-                                  ? AppDesign.danger
-                                  : (_cameraError != null
-                                        ? AppDesign.warning
-                                        : AppDesign.accent(scannerDark)),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              scannerTitle,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: AppDesign.textPrimary(scannerDark),
-                                fontSize: 16,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.2,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    MobileTouchIconButton(
-                      targetKey: _staticImage == null
-                          ? _tourScannerCloseKey
-                          : null,
-                      icon: Icons.close_rounded,
-                      tooltip: 'Close scanner and return to map',
-                      foregroundColor: AppDesign.textPrimary(scannerDark),
-                      backgroundColor: AppDesign.sunken(scannerDark),
-                      borderColor: AppDesign.border(scannerDark),
-                      shape: BoxShape.rectangle,
-                      onPressed: () async {
-                        if (_tourController.isRunning) {
-                          _tourController.cancelWithoutCompleting();
-                        }
-                        if (_isRealtimeMode) {
-                          await _stopRealtime();
-                        }
-                        if (!mounted) return;
-                        _reportNoteController.clear();
-                        setState(() {
-                          _currentIndex = 0;
-                          _staticImage = null;
-                          _staticRecognitions = null;
-                          _photoDetectionError = null;
-                          _cameraError = null;
-                        });
-                      },
-                    ),
-                  ],
-                ),
-              ),
-
-              Divider(
-                height: 1,
-                color: AppDesign.border(scannerDark),
-                thickness: 1,
-              ),
-
-              if (!_isRealtimeMode && _staticImage == null) ...[
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final media = MediaQuery.of(context);
-                      final bool isLandscape =
-                          media.size.width > media.size.height &&
-                          media.size.height < 560;
-                      if (isLandscape &&
-                          !_isStartingCamera &&
-                          _cameraError == null) {
-                        return SafeArea(
-                          top: false,
-                          child: Center(
-                            child: SingleChildScrollView(
-                              padding: const EdgeInsets.fromLTRB(
-                                24,
-                                12,
-                                24,
-                                56,
-                              ),
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 640),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  crossAxisAlignment: CrossAxisAlignment.center,
-                                  children: [
-                                    Expanded(
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              RoadSenseLogo(
-                                                size: 52,
-                                                isDarkOverride: scannerDark,
-                                              ),
-                                              const SizedBox(width: 14),
-                                              Flexible(
-                                                child: Text(
-                                                  'Scan road defects',
-                                                  style: TextStyle(
-                                                    color: AppDesign.textPrimary(
-                                                      scannerDark,
-                                                    ),
-                                                    fontSize: 22,
-                                                    fontWeight: FontWeight.w800,
-                                                    height: 1.15,
-                                                    letterSpacing: -0.3,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          const SizedBox(height: 10),
-                                          Text(
-                                            'Hold steady in daylight to detect potholes and road cracks. Nothing is uploaded until you review.',
-                                            style: TextStyle(
-                                              color: AppDesign.textSecondary(
-                                                scannerDark,
-                                              ),
-                                              fontSize: 12.5,
-                                              height: 1.4,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(width: 24),
-                                    SizedBox(
-                                      key: _tourScannerStartKey,
-                                      width: 220,
-                                      child: ElevatedButton.icon(
-                                        style: ElevatedButton.styleFrom(
-                                          backgroundColor: AppDesign.brand,
-                                          foregroundColor: Colors.white,
-                                          minimumSize: const Size.fromHeight(48),
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 16,
-                                            vertical: 12,
-                                          ),
-                                          elevation: 0,
-                                          shape: RoundedRectangleBorder(
-                                            borderRadius: BorderRadius.circular(
-                                              14,
-                                            ),
-                                          ),
-                                        ),
-                                        onPressed: _toggleRealtime,
-                                        icon: const Icon(
-                                          Icons.radar_rounded,
-                                          size: 20,
-                                        ),
-                                        label: const Text(
-                                          'Start Live Scanner',
-                                          style: TextStyle(
-                                            fontSize: 15,
-                                            fontWeight: FontWeight.w800,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      }
-                      return SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(24, 20, 24, 96),
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            minHeight: (constraints.maxHeight - 116).clamp(
-                              0.0,
-                              double.infinity,
-                            ),
-                          ),
-                          child: Center(
-                            child: _isStartingCamera
-                                ? MobileStateCard(
-                                    icon: Icons.cameraswitch_rounded,
-                                    iconColor: AppDesign.accent(scannerDark),
-                                    title: 'Preparing live scanner',
-                                    message:
-                                        'Loading the 4-class road defect detector and initializing camera preview.',
-                                    isLoading: true,
-                                  )
-                                : _cameraError != null
-                                ? MobileStateCard(
-                                    icon: Icons.videocam_off_rounded,
-                                    iconColor: AppDesign.warning,
-                                    title: 'Camera unavailable',
-                                    message: _cameraError!,
-                                    primaryLabel: 'Retry Live Scanner',
-                                    onPrimaryPressed: _toggleRealtime,
-                                  )
-                                : Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      RoadSenseLogo(
-                                        size: 72,
-                                        isDarkOverride: scannerDark,
-                                      ),
-                                      const SizedBox(height: 20),
-                                      Text(
-                                        'Scan road defects',
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                          color: AppDesign.textPrimary(
-                                            scannerDark,
-                                          ),
-                                          fontSize: 26,
-                                          fontWeight: FontWeight.w800,
-                                          height: 1.15,
-                                          letterSpacing: -0.3,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 10),
-                                      Text(
-                                        'Hold steady in daylight to detect potholes, alligator cracks, longitudinal cracks, and transverse cracks. Nothing is uploaded until you review and submit.',
-                                        style: TextStyle(
-                                          color: AppDesign.textSecondary(
-                                            scannerDark,
-                                          ),
-                                          fontSize: 13.5,
-                                          height: 1.45,
-                                        ),
-                                        textAlign: TextAlign.center,
-                                      ),
-                                      const SizedBox(height: 16),
-                                      Wrap(
-                                        spacing: 8,
-                                        runSpacing: 8,
-                                        alignment: WrapAlignment.center,
-                                        children: [
-                                          for (final cls
-                                              in DpwhStandards.allClasses)
-                                            MobileDefectPill(
-                                              defectClass: cls,
-                                              showCode: true,
-                                            ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 28),
-                                      SizedBox(
-                                        key: _tourScannerStartKey,
-                                        width: double.infinity,
-                                        child: ElevatedButton.icon(
-                                          style: ElevatedButton.styleFrom(
-                                            backgroundColor: AppDesign.brand,
-                                            foregroundColor: Colors.white,
-                                            minimumSize: const Size.fromHeight(
-                                              54,
-                                            ),
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 16,
-                                              vertical: 14,
-                                            ),
-                                            elevation: 0,
-                                            shape: RoundedRectangleBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(14),
-                                            ),
-                                          ),
-                                          onPressed: _toggleRealtime,
-                                          icon: const Icon(
-                                            Icons.radar_rounded,
-                                            size: 22,
-                                          ),
-                                          label: const Text(
-                                            'Start Live Scanner',
-                                            style: TextStyle(
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.w800,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ] else if (_isRealtimeMode) ...[
-                Expanded(
-                  child: Builder(
-                    builder: (context) {
-                      final media = MediaQuery.of(context);
-                      final bool isLandscape =
-                          media.size.width > media.size.height &&
-                          media.size.height < 560;
-                      // LayoutBuilder gives the ACTUAL camera-preview area size,
-                      // which is smaller than MediaQuery.size (excludes header + capture bar).
-                      // Using the wrong (full-screen) size inflates scaleY and shifts
-                      // every bounding box downward.
-                      final Widget cameraStack = LayoutBuilder(
-                        builder: (context, constraints) {
-                      final cameraViewSize = Size(
-                        constraints.maxWidth,
-                        constraints.maxHeight,
-                      );
-                      _liveCameraViewSize = cameraViewSize;
-                      _livePreviewAspectRatio =
-                          (_cameraController != null &&
-                              _cameraController!.value.isInitialized)
-                          ? _cameraPreviewDisplayAspectRatio(_cameraController!)
-                          : null;
-                      return Stack(
-                        children: [
-                          if (_cameraController != null &&
-                              _cameraController!.value.isInitialized)
-                            Positioned.fill(
-                              child: ClipRect(
-                                child: FittedBox(
-                                  fit: BoxFit.cover,
-                                  child: SizedBox(
-                                    width:
-                                        (_livePreviewAspectRatio ??
-                                            (3.0 / 4.0)) *
-                                        1000.0,
-                                    height: 1000.0,
-                                    child: CameraPreview(_cameraController!),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ValueListenableBuilder<List<Map<String, dynamic>>?>(
-                            valueListenable: _cameraRecognitionsNotifier,
-                            builder: (context, recs, _) {
-                              final snapshot = _liveBuffer.current(
-                                DateTime.now(),
-                              );
-                              final hasDetections =
-                                  snapshot != null && !_liveBuffer.isHeld;
-                              return Stack(
-                                children: [
-                                  if (hasDetections)
-                                    ..._liveDetectionBoxes(
-                                      cameraViewSize,
-                                      snapshot,
-                                    ),
-                                  if (!hasDetections)
-                                    Center(
-                                      child: IgnorePointer(
-                                        child: Container(
-                                          width: 220,
-                                          height: 220,
-                                          decoration: BoxDecoration(
-                                            border: Border.all(
-                                              color: Colors.white.withValues(
-                                                alpha: disableAnimations
-                                                    ? 0.45
-                                                    : 0.30,
-                                              ),
-                                              width: 1.5,
-                                            ),
-                                            borderRadius: BorderRadius.circular(
-                                              16,
-                                            ),
-                                          ),
-                                          child: Column(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              Padding(
-                                                padding: const EdgeInsets.only(
-                                                  top: 10,
-                                                  left: 8,
-                                                  right: 8,
-                                                ),
-                                                child: Text(
-                                                  'Align road surface in frame',
-                                                  textAlign: TextAlign.center,
-                                                  style: TextStyle(
-                                                    color: Colors.white
-                                                        .withValues(
-                                                          alpha: 0.88,
-                                                        ),
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                                ),
-                                              ),
-                                              Icon(
-                                                Icons.control_camera_rounded,
-                                                color: Colors.white.withValues(
-                                                  alpha: 0.35,
-                                                ),
-                                                size: 32,
-                                              ),
-                                              Padding(
-                                                padding: const EdgeInsets.only(
-                                                  bottom: 10,
-                                                  left: 8,
-                                                  right: 8,
-                                                ),
-                                                child: Text(
-                                                  'Hold steady to lock detection',
-                                                  textAlign: TextAlign.center,
-                                                  style: TextStyle(
-                                                    color: Colors.white
-                                                        .withValues(
-                                                          alpha: 0.88,
-                                                        ),
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              );
-                            },
-                          ),
-                          Positioned(
-                            top: 10,
-                            right: 10,
-                            child: SafeArea(
-                              bottom: false,
-                              child: Material(
-                                color: Colors.transparent,
-                                child: InkWell(
-                                  key: _tourScannerPerspectiveKey,
-                                  borderRadius: BorderRadius.circular(20),
-                                  onTap: () {
-                                    setState(() {
-                                      _isSideOfRoadView = !_isSideOfRoadView;
-                                    });
-                                    _publishLiveSnapshot(_scanEpoch);
-                                  },
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 6,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xCC0F172A),
-                                      borderRadius: BorderRadius.circular(20),
-                                      border: Border.all(
-                                        color: _isSideOfRoadView
-                                            ? AppDesign.accent(
-                                                true,
-                                              ).withValues(alpha: 0.75)
-                                            : Colors.white24,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.swap_horiz_rounded,
-                                          size: 15,
-                                          color: _isSideOfRoadView
-                                              ? AppDesign.accent(true)
-                                              : Colors.white70,
-                                        ),
-                                        const SizedBox(width: 5),
-                                        Text(
-                                          _isSideOfRoadView
-                                              ? 'Side of road'
-                                              : 'Along road',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  );
-                      if (isLandscape) {
-                        return Row(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Expanded(child: cameraStack),
-                            Container(
-                              width: 148,
-                              color: AppDesign.bg(scannerDark),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 12,
-                              ),
-                              child: SafeArea(
-                                left: false,
-                                top: false,
-                                child: Center(
-                                  child: SizedBox(
-                                    key: _tourScannerCaptureKey,
-                                    width: double.infinity,
-                                    child: ElevatedButton(
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor: AppDesign.danger,
-                                        foregroundColor: Colors.white,
-                                        minimumSize: const Size(0, 64),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 12,
-                                        ),
-                                        elevation: 0,
-                                        shape: RoundedRectangleBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            18,
-                                          ),
-                                        ),
-                                      ),
-                                      onPressed: _captureFromStream,
-                                      child: const Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                            Icons.camera_alt_rounded,
-                                            size: 24,
-                                          ),
-                                          SizedBox(height: 6),
-                                          Text(
-                                            'Save Frame',
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w900,
-                                              letterSpacing: 0.3,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        );
-                      }
-                      return Column(
-                        children: [
-                          Expanded(child: cameraStack),
-                          Container(
-                            color: AppDesign.bg(scannerDark),
-                            padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
-                            child: SafeArea(
-                              top: false,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  SizedBox(
-                                    key: _tourScannerCaptureKey,
-                                    width: double.infinity,
-                                    child: ElevatedButton.icon(
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor: AppDesign.danger,
-                                        foregroundColor: Colors.white,
-                                        minimumSize: const Size.fromHeight(58),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 16,
-                                          vertical: 8,
-                                        ),
-                                        elevation: 0,
-                                        shape: RoundedRectangleBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            18,
-                                          ),
-                                        ),
-                                      ),
-                                      onPressed: _captureFromStream,
-                                      icon: const Icon(
-                                        Icons.camera_alt_rounded,
-                                        size: 22,
-                                      ),
-                                      label: const Text(
-                                        'Save Scan Frame',
-                                        style: TextStyle(
-                                          fontSize: 16,
-                                          fontWeight: FontWeight.w900,
-                                          letterSpacing: 0.4,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    'Saves the detected frame for review — nothing is submitted yet.',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      color: AppDesign.textSecondary(
-                                        scannerDark,
-                                      ),
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-              ] else if (_staticImage != null) ...[
-                Expanded(
-                  child: Builder(
-                    builder: (context) {
-                      final media = MediaQuery.of(context);
-                      final bool isLandscape =
-                          media.size.width > media.size.height &&
-                          media.size.height < 560;
-                      return SafeArea(
-                        top: false,
-                        child: SingleChildScrollView(
-                          padding: EdgeInsets.only(
-                            bottom: isLandscape ? 72 : 112,
-                          ),
-                          child: Center(
-                            child: ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxWidth: isLandscape ? 720 : double.infinity,
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                        GestureDetector(
-                          onTap: () {
-                            final imageFile = _staticImage;
-                            if (imageFile == null) return;
-                            showDialog<void>(
-                              context: context,
-                              builder: (dialogCtx) => Dialog.fullscreen(
-                                backgroundColor: Colors.black,
-                                child: Stack(
-                                  children: [
-                                    Center(
-                                      child: InteractiveViewer(
-                                        minScale: 1.0,
-                                        maxScale: 5.0,
-                                        child: Image.file(
-                                          imageFile,
-                                          fit: BoxFit.contain,
-                                        ),
-                                      ),
-                                    ),
-                                    Positioned(
-                                      top:
-                                          MediaQuery.paddingOf(dialogCtx).top +
-                                          12,
-                                      right: 16,
-                                      child: MobileTouchIconButton(
-                                        icon: Icons.close_rounded,
-                                        tooltip: 'Close full-screen photo',
-                                        backgroundColor: const Color(
-                                          0xCC0F172A,
-                                        ),
-                                        foregroundColor: Colors.white,
-                                        borderColor: Colors.white.withValues(
-                                          alpha: 0.24,
-                                        ),
-                                        onPressed: () =>
-                                            Navigator.of(dialogCtx).pop(),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                          child: Container(
-                            color: Colors.black,
-                            child: ConstrainedBox(
-                              constraints: BoxConstraints(
-                                minHeight: isLandscape ? 150 : 220,
-                                maxHeight: isLandscape
-                                    ? (media.size.height * 0.52).clamp(
-                                        150.0,
-                                        220.0,
-                                      )
-                                    : (media.size.height * 0.48).clamp(
-                                        220.0,
-                                        440.0,
-                                      ),
-                              ),
-                              child: LayoutBuilder(
-                                builder: (context, constraints) {
-                                  final viewSize = Size(
-                                    constraints.maxWidth,
-                                    constraints.maxHeight,
-                                  );
-                                  return Stack(
-                                    children: [
-                                      Positioned.fill(
-                                        child: Image.file(
-                                          _staticImage!,
-                                          fit: BoxFit.contain,
-                                        ),
-                                      ),
-                                      ...displayBoxesForStatic(
-                                        viewSize,
-                                        _staticRecognitions,
-                                      ),
-                                      Positioned(
-                                        top: 12,
-                                        left: 12,
-                                        right: 12,
-                                        child: Wrap(
-                                          spacing: 8,
-                                          runSpacing: 6,
-                                          alignment: WrapAlignment.spaceBetween,
-                                          children: [
-                                            Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 10,
-                                                    vertical: 6,
-                                                  ),
-                                              decoration: BoxDecoration(
-                                                color: const Color(0xCC0F172A),
-                                                borderRadius:
-                                                    BorderRadius.circular(10),
-                                                border: Border.all(
-                                                  color: Colors.white
-                                                      .withValues(alpha: 0.16),
-                                                ),
-                                              ),
-                                              child: const Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  Icon(
-                                                    Icons.save_alt_rounded,
-                                                    size: 14,
-                                                    color: Colors.white,
-                                                  ),
-                                                  SizedBox(width: 6),
-                                                  Text(
-                                                    'Saved locally • Not submitted',
-                                                    style: TextStyle(
-                                                      color: Colors.white,
-                                                      fontSize: 12,
-                                                      fontWeight:
-                                                          FontWeight.w700,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                            Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 10,
-                                                    vertical: 6,
-                                                  ),
-                                              decoration: BoxDecoration(
-                                                color: const Color(0xCC0F172A),
-                                                borderRadius:
-                                                    BorderRadius.circular(10),
-                                                border: Border.all(
-                                                  color: Colors.white
-                                                      .withValues(alpha: 0.16),
-                                                ),
-                                              ),
-                                              child: const Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  Icon(
-                                                    Icons.zoom_in_rounded,
-                                                    size: 14,
-                                                    color: Colors.white,
-                                                  ),
-                                                  SizedBox(width: 4),
-                                                  Text(
-                                                    'Tap photo to zoom',
-                                                    style: TextStyle(
-                                                      color: Colors.white,
-                                                      fontSize: 12,
-                                                      fontWeight:
-                                                          FontWeight.w600,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ],
-                                  );
-                                },
-                              ),
-                            ),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-                          decoration: BoxDecoration(
-                            color: AppDesign.bg(scannerDark),
-                            border: Border(
-                              top: BorderSide(
-                                color: AppDesign.border(scannerDark),
-                              ),
-                            ),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              const MobileReportLifecycleBanner(activeStage: 1),
-                              if (_isOffline) ...[
-                                const SizedBox(height: 12),
-                                const MobileOfflineBanner(
-                                  message:
-                                      'You are offline. Submitting saves this report on your device and uploads it automatically for admin review when reconnected.',
-                                ),
-                              ],
-                              const SizedBox(height: 12),
-                              Container(
-                                key: _tourReviewSummaryKey,
-                                child: Builder(
-                                  builder: (context) {
-                                    if (_isAnalyzingPhoto) {
-                                      return MobileStateCard(
-                                        icon: Icons.manage_search_rounded,
-                                        iconColor: AppDesign.accent(
-                                          scannerDark,
-                                        ),
-                                        title: 'Analyzing road surface',
-                                        message:
-                                            'Checking the saved photo for potholes, alligator cracks, longitudinal cracks, and transverse cracks.',
-                                        isLoading: true,
-                                      );
-                                    }
-                                    final hasDetections =
-                                        _staticRecognitions != null &&
-                                        _staticRecognitions!.isNotEmpty;
-                                    if (!hasDetections) {
-                                      return MobileStateCard(
-                                        icon: Icons.info_outline_rounded,
-                                        iconColor: AppDesign.warning,
-                                        title: _photoDetectionError != null
-                                            ? 'Analysis unavailable'
-                                            : 'No road defect detected',
-                                        message:
-                                            _photoDetectionError ??
-                                            'Try retaking closer in good light covering a pothole, alligator crack, longitudinal crack, or transverse crack.',
-                                      );
-                                    }
-
-                                    final detections = _staticRecognitions!;
-                                    final Map<DpwhDefectClass, int>
-                                    classCounts = {};
-                                    double topConf = -1.0;
-                                    DpwhDefectClass topClass =
-                                        DpwhStandards.pothole;
-                                    for (final det in detections) {
-                                      final c = DpwhStandards.classify(
-                                        det['tag'] as String?,
-                                      );
-                                      classCounts[c] =
-                                          (classCounts[c] ?? 0) + 1;
-                                      final box = det['box'] as List<dynamic>?;
-                                      final conf =
-                                          (box != null && box.length > 4)
-                                          ? (box[4] as num).toDouble()
-                                          : 0.0;
-                                      if (conf > topConf) {
-                                        topConf = conf;
-                                        topClass = c;
-                                      }
-                                    }
-
-                                    final int confPct =
-                                        (topConf.clamp(0.0, 1.0) * 100).round();
-
-                                    return MobileSectionCard(
-                                      padding: const EdgeInsets.all(14),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Wrap(
-                                            spacing: 8,
-                                            runSpacing: 6,
-                                            crossAxisAlignment:
-                                                WrapCrossAlignment.center,
-                                            children: [
-                                              MobileDefectPill(
-                                                defectClass: topClass,
-                                                showCode: true,
-                                              ),
-
-                                              Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 9,
-                                                      vertical: 4,
-                                                    ),
-                                                decoration: BoxDecoration(
-                                                  color: AppDesign.brandWash(
-                                                    scannerDark,
-                                                  ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(
-                                                        AppDesign.radiusPill,
-                                                      ),
-                                                  border: Border.all(
-                                                    color:
-                                                        AppDesign.brandBorder(
-                                                          scannerDark,
-                                                        ),
-                                                  ),
-                                                ),
-                                                child: Text(
-                                                  '${detections.length} ${detections.length == 1 ? 'defect' : 'defects'} • $confPct% AI match',
-                                                  style: TextStyle(
-                                                    color: AppDesign.accent(
-                                                      scannerDark,
-                                                    ),
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          if (classCounts.length > 1 ||
-                                              detections.length > 1) ...[
-                                            const SizedBox(height: 10),
-                                            Wrap(
-                                              spacing: 8,
-                                              runSpacing: 6,
-                                              children: [
-                                                for (final entry
-                                                    in classCounts.entries)
-                                                  MobileDefectPill(
-                                                    defectClass: entry.key,
-                                                    showCode: true,
-                                                  ),
-                                              ],
-                                            ),
-                                          ],
-                                          const SizedBox(height: 12),
-                                          Container(
-                                            padding: const EdgeInsets.all(12),
-                                            decoration: BoxDecoration(
-                                              color: AppDesign.sunken(
-                                                scannerDark,
-                                              ),
-                                              borderRadius:
-                                                  BorderRadius.circular(
-                                                    AppDesign.radiusMd,
-                                                  ),
-                                              border: Border.all(
-                                                color: AppDesign.border(
-                                                  scannerDark,
-                                                ),
-                                              ),
-                                            ),
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Text(
-                                                  '${topClass.name} • ${topClass.correctiveMeasure}',
-                                                  style: TextStyle(
-                                                    color:
-                                                        AppDesign.textPrimary(
-                                                          scannerDark,
-                                                        ),
-                                                    fontSize: 13,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                                ),
-                                                const SizedBox(height: 4),
-                                                Text(
-                                                  topClass.correctiveMeasure,
-                                                  style: TextStyle(
-                                                    color:
-                                                        AppDesign.textSecondary(
-                                                          scannerDark,
-                                                        ),
-                                                    fontSize: 12.5,
-                                                    height: 1.4,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                          const SizedBox(height: 10),
-                                          Row(
-                                            children: [
-                                              Icon(
-                                                Icons.my_location_rounded,
-                                                size: 16,
-                                                color: AppDesign.accent(
-                                                  scannerDark,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 8),
-                                              Expanded(
-                                                child: Text(
-                                                  'GPS location and barangay LGU zone attach automatically on submit. Reports appear on the public map after admin review.',
-                                                  style: TextStyle(
-                                                    color:
-                                                        AppDesign.textSecondary(
-                                                          scannerDark,
-                                                        ),
-                                                    fontSize: 12,
-                                                    height: 1.35,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ],
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-
-                              const SizedBox(height: 12),
-                              SizedBox(
-                                key: _tourReviewSubmitKey,
-                                width: double.infinity,
-                                child: ElevatedButton.icon(
-                                  onPressed:
-                                      _isSending ||
-                                          _isAnalyzingPhoto ||
-                                          (_staticRecognitions?.isEmpty ?? true)
-                                      ? null
-                                      : _sendToMap,
-                                  style:
-                                      AppDesign.primaryButtonStyle(
-                                        isDark: scannerDark,
-                                      ).copyWith(
-                                        minimumSize:
-                                            const WidgetStatePropertyAll(
-                                              Size.fromHeight(54),
-                                            ),
-                                      ),
-                                  icon: _isSending
-                                      ? const SizedBox(
-                                          width: 20,
-                                          height: 20,
-                                          child: CircularProgressIndicator(
-                                            color: Colors.white,
-                                            strokeWidth: 2.5,
-                                          ),
-                                        )
-                                      : const Icon(
-                                          Icons.cloud_upload_rounded,
-                                          size: 22,
-                                        ),
-                                  label: Text(
-                                    _isSending
-                                        ? 'Submitting report...'
-                                        : (_isOffline
-                                              ? 'Save & Queue Report Offline'
-                                              : 'Submit Report'),
-                                    style: const TextStyle(
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w800,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 10),
-                              SizedBox(
-                                key: _tourReviewRetakeKey,
-                                width: double.infinity,
-                                child: OutlinedButton.icon(
-                                  onPressed: _isAnalyzingPhoto || _isSending
-                                      ? null
-                                      : () {
-                                          if (_tourController.activeTour ==
-                                              MobileTourId.review) {
-                                            _tourController
-                                                .cancelWithoutCompleting();
-                                          }
-                                          _reportNoteController.clear();
-                                          setState(() {
-                                            _staticImage = null;
-                                            _staticRecognitions = null;
-                                            _photoDetectionError = null;
-                                          });
-                                          unawaited(_maybeStartScannerTour());
-                                        },
-                                  style:
-                                      AppDesign.outlinedButtonStyle(
-                                        isDark: scannerDark,
-                                      ).copyWith(
-                                        minimumSize:
-                                            const WidgetStatePropertyAll(
-                                              Size.fromHeight(50),
-                                            ),
-                                      ),
-                                  icon: const Icon(
-                                    Icons.replay_rounded,
-                                    size: 20,
-                                  ),
-                                  label: const Text(
-                                    'Retake Scan',
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-                    },
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-
     return ListenableBuilder(
       listenable: _tourController,
       builder: (context, _) {
@@ -3753,63 +2820,72 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
                 reportsLastUpdatedAt: _reportsLastUpdatedAt,
                 isUsingCachedData: _isUsingCachedData,
               ),
-              scannerOverlay,
-              ProfileScreen(
-                section: ProfileScreenSection.reports,
-                tourTargets: _reportGuideTargets,
-                pendingQueue: _resolvedPendingQueue,
-                onRetryPendingReports: _retryPendingReports,
-                onSwitchToMap: () => _onTabSelected(0),
-                onOpenScan: () => _onTabSelected(1),
-                onReplayTour: _replayAppTour,
-                onLocateOnMap: (location, docId, data) {
-                  _onTabSelected(0);
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    _mapScreenKey.currentState?.locatePothole(
-                      location,
-                      docId,
-                      data,
-                    );
-                  });
-                },
-                onLocateAllOnMap: (locations, {String filterLabel = 'all'}) {
-                  _onTabSelected(0);
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    _mapScreenKey.currentState?.locateAllPotholes(
-                      locations,
-                      filterLabel: filterLabel,
-                    );
-                  });
-                },
-              ),
-              ProfileScreen(
-                section: ProfileScreenSection.profile,
-                tourTargets: _profileGuideTargets,
-                pendingQueue: _resolvedPendingQueue,
-                onRetryPendingReports: _retryPendingReports,
-                onSwitchToMap: () => _onTabSelected(0),
-                onOpenScan: () => _onTabSelected(1),
-                onReplayTour: _replayAppTour,
-                onLocateOnMap: (location, docId, data) {
-                  _onTabSelected(0);
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    _mapScreenKey.currentState?.locatePothole(
-                      location,
-                      docId,
-                      data,
-                    );
-                  });
-                },
-                onLocateAllOnMap: (locations, {String filterLabel = 'all'}) {
-                  _onTabSelected(0);
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    _mapScreenKey.currentState?.locateAllPotholes(
-                      locations,
-                      filterLabel: filterLabel,
-                    );
-                  });
-                },
-              ),
+              if (_currentIndex == 1)
+                _buildScanner()
+              else
+                const SizedBox.shrink(),
+              if (_openedTabs.contains(2))
+                ProfileScreen(
+                  section: ProfileScreenSection.reports,
+                  tourTargets: _reportGuideTargets,
+                  pendingQueue: _resolvedPendingQueue,
+                  onRetryPendingReports: _retryPendingReports,
+                  onSwitchToMap: () => _onTabSelected(0),
+                  onOpenScan: () => _onTabSelected(1),
+                  onReplayTour: _replayAppTour,
+                  onLocateOnMap: (location, docId, data) {
+                    _onTabSelected(0);
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _mapScreenKey.currentState?.locatePothole(
+                        location,
+                        docId,
+                        data,
+                      );
+                    });
+                  },
+                  onLocateAllOnMap: (locations, {String filterLabel = 'all'}) {
+                    _onTabSelected(0);
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _mapScreenKey.currentState?.locateAllPotholes(
+                        locations,
+                        filterLabel: filterLabel,
+                      );
+                    });
+                  },
+                )
+              else
+                const SizedBox.shrink(),
+              if (_openedTabs.contains(3))
+                ProfileScreen(
+                  section: ProfileScreenSection.profile,
+                  tourTargets: _profileGuideTargets,
+                  pendingQueue: _resolvedPendingQueue,
+                  onRetryPendingReports: _retryPendingReports,
+                  onSwitchToMap: () => _onTabSelected(0),
+                  onOpenScan: () => _onTabSelected(1),
+                  onReplayTour: _replayAppTour,
+                  onLocateOnMap: (location, docId, data) {
+                    _onTabSelected(0);
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _mapScreenKey.currentState?.locatePothole(
+                        location,
+                        docId,
+                        data,
+                      );
+                    });
+                  },
+                  onLocateAllOnMap: (locations, {String filterLabel = 'all'}) {
+                    _onTabSelected(0);
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _mapScreenKey.currentState?.locateAllPotholes(
+                        locations,
+                        filterLabel: filterLabel,
+                      );
+                    });
+                  },
+                )
+              else
+                const SizedBox.shrink(),
             ],
           ),
           bottomNavigationBar: ValueListenableBuilder<bool>(
@@ -3833,7 +2909,13 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
 
         return Stack(
           children: [
-            scaffold,
+            PopScope(
+              canPop: _currentIndex != 1,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop && _currentIndex == 1) _closeScanner();
+              },
+              child: scaffold,
+            ),
             SpotlightTourOverlay(controller: _tourController),
           ],
         );

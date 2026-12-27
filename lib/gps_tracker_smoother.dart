@@ -1,5 +1,8 @@
 import 'dart:math' as math;
+import 'package:geolocator/geolocator.dart' show Position;
 import 'package:latlong2/latlong.dart';
+
+import 'gps_accuracy.dart';
 
 /// Raw location sample fed into [GpsTrackerSmoother].
 class GpsFixSample {
@@ -9,6 +12,15 @@ class GpsFixSample {
   final double speedMps;
   final double? headingDeg;
   final bool isMock;
+
+  factory GpsFixSample.fromPosition(Position fix) => GpsFixSample(
+    position: LatLng(fix.latitude, fix.longitude),
+    timestamp: fix.timestamp,
+    accuracyMeters: fix.accuracy,
+    // A speed smaller than its uncertainty is not evidence of travel.
+    speedMps: fix.speed > 0 && fix.speedAccuracy > fix.speed ? -1 : fix.speed,
+    headingDeg: fix.heading,
+  );
 
   const GpsFixSample({
     required this.position,
@@ -74,7 +86,6 @@ class GpsTrackerSmoother {
   static const double _maxPlausibleSpeedMps = 55.0; // ~198 km/h
   static const double _maxDeadReckonSeconds = 1.0;
   static const double _gpsHeadingMinSpeedMps = 2.0; // ~7.2 km/h
-  static const double _maxAccuracyMeters = 65.0;
 
   LatLng? _filteredPos;
   LatLng? _displayPos;
@@ -84,11 +95,12 @@ class GpsTrackerSmoother {
   double _velNorthMps = 0.0;
   double _velEastMps = 0.0;
   double _speedMps = 0.0;
+  bool _inferredSpeed = false;
   double _varianceM2 = 100.0;
 
   DateTime? _lastFixTime;
   double _lastAccuracyM = 10.0;
-  int _consecutiveOutliers = 0;
+  DateTime? _pendingOutlierTime;
   LatLng? _pendingOutlierPos;
 
   List<LatLng>? _lastRoute;
@@ -135,7 +147,20 @@ class GpsTrackerSmoother {
     double maxDistanceMeters = 120.0,
   }) {
     if (route.length < 2) return null;
-    final best = _projectRange(route, origin, 0, route.length - 2);
+    return _bearingAhead(
+      route,
+      _projectRange(route, origin, 0, route.length - 2),
+      lookaheadMeters,
+      maxDistanceMeters,
+    );
+  }
+
+  static double? _bearingAhead(
+    List<LatLng> route,
+    _RouteProjection? best,
+    double lookaheadMeters,
+    double maxDistanceMeters,
+  ) {
     if (best == null || best.distanceMeters > maxDistanceMeters) return null;
     final ahead = _advanceAlongRoute(
       route,
@@ -182,10 +207,11 @@ class GpsTrackerSmoother {
     _velNorthMps = 0.0;
     _velEastMps = 0.0;
     _speedMps = 0.0;
+    _inferredSpeed = false;
     _varianceM2 = 25.0;
     _lastFixTime = null;
     _lastAccuracyM = 10.0;
-    _consecutiveOutliers = 0;
+    _pendingOutlierTime = null;
     _pendingOutlierPos = null;
     _lastRoute = null;
     _routeSnapIndex = null;
@@ -200,11 +226,35 @@ class GpsTrackerSmoother {
     double routeSnapMaxMeters = 22.0,
     bool isNavigating = false,
   }) {
-    final accuracy = (fix.accuracyMeters.isFinite && fix.accuracyMeters > 0)
-        ? fix.accuracyMeters
-        : 10.0;
-    final hasReportedSpeed = fix.speedMps.isFinite && fix.speedMps >= 0.0;
-    final reportedSpeed = hasReportedSpeed ? fix.speedMps : 0.0;
+    GpsFilterResult rejected() => GpsFilterResult(
+      accepted: false,
+      filteredPosition: _filteredPos,
+      speedMps: _speedMps,
+    );
+    final pos = fix.position;
+    if (!pos.latitude.isFinite ||
+        !pos.longitude.isFinite ||
+        pos.latitude.abs() > 90 ||
+        pos.longitude.abs() > 180 ||
+        !fix.accuracyMeters.isFinite ||
+        fix.accuracyMeters < 0 ||
+        (!fix.isMock && fix.accuracyMeters > gpsMaximumMeters)) {
+      return rejected();
+    }
+    if (!fix.isMock &&
+        _lastFixTime != null &&
+        !fix.timestamp.isAfter(_lastFixTime!)) {
+      return rejected();
+    }
+
+    // Zero means that the platform did not supply horizontal accuracy.
+    final accuracy = fix.accuracyMeters > 0 ? fix.accuracyMeters : 15.0;
+    final hasReportedSpeed =
+        fix.speedMps.isFinite &&
+        fix.speedMps >= 0 &&
+        fix.speedMps <= _maxPlausibleSpeedMps;
+    var reportedSpeed = hasReportedSpeed ? fix.speedMps : 0.0;
+    double? inferredCourse;
     final validCourse =
         fix.headingDeg != null &&
         fix.headingDeg!.isFinite &&
@@ -217,11 +267,14 @@ class GpsTrackerSmoother {
       _snappedToRoute = false;
     }
 
-    // First lock ever: initialize directly without lag.
-    if (_filteredPos == null || _lastFixTime == null) {
+    GpsFilterResult acquireLock() {
+      _routeSnapIndex = null;
+      _snappedToRoute = false;
+      _movingForwardAlongRoute = true;
       var initialPos = fix.position;
+      _RouteProjection? proj;
       if (activeRoute != null && activeRoute.length >= 2) {
-        final proj = _projectOntoRoute(activeRoute, initialPos);
+        proj = _projectOntoRoute(activeRoute, initialPos);
         if (proj != null && proj.distanceMeters <= routeSnapMaxMeters) {
           initialPos = proj.point;
           _snappedToRoute = true;
@@ -231,14 +284,16 @@ class GpsTrackerSmoother {
         }
       }
       _filteredPos = initialPos;
-      _displayPos ??= initialPos;
+      _displayPos = initialPos;
       _varianceM2 = accuracy * accuracy;
       _lastFixTime = fix.timestamp;
       _lastAccuracyM = accuracy;
       _speedMps = reportedSpeed;
+      _inferredSpeed = inferredCourse != null;
       double? fusedHeading;
-      if (validCourse && reportedSpeed >= _gpsHeadingMinSpeedMps) {
-        fusedHeading = normalizeAngleDeg(fix.headingDeg!);
+      final course = inferredCourse ?? (validCourse ? fix.headingDeg : null);
+      if (course != null && reportedSpeed >= _gpsHeadingMinSpeedMps) {
+        fusedHeading = normalizeAngleDeg(course);
         _targetHeadingDeg = fusedHeading;
         _displayHeadingDeg ??= fusedHeading;
         final rad = fusedHeading * math.pi / 180.0;
@@ -246,12 +301,7 @@ class GpsTrackerSmoother {
         _velEastMps = reportedSpeed * math.sin(rad);
       } else {
         if (isNavigating && activeRoute != null && activeRoute.length >= 2) {
-          final navHeading = routeForwardBearingDeg(
-            activeRoute,
-            initialPos,
-            lookaheadMeters: 28.0,
-            maxDistanceMeters: 80.0,
-          );
+          final navHeading = _bearingAhead(activeRoute, proj, 28, 80);
           if (navHeading != null) {
             fusedHeading = navHeading;
             _targetHeadingDeg = navHeading;
@@ -270,8 +320,8 @@ class GpsTrackerSmoother {
       );
     }
 
-    final dtSec =
-        fix.timestamp.difference(_lastFixTime!).inMicroseconds / 1e6;
+    if (_filteredPos == null || _lastFixTime == null) return acquireLock();
+    final dtSec = fix.timestamp.difference(_lastFixTime!).inMicroseconds / 1e6;
     if (dtSec < 0) {
       return GpsFilterResult(
         accepted: false,
@@ -321,107 +371,90 @@ class GpsTrackerSmoother {
       );
     }
 
-    // Reject severely inaccurate cell/Wi-Fi spikes when we already have a recent fix.
-    if (accuracy > _maxAccuracyMeters && dtSec < 8.0) {
-      return GpsFilterResult(
-        accepted: false,
-        filteredPosition: _filteredPos,
-        speedMps: _speedMps,
-      );
-    }
-
     final prevPos = _filteredPos!;
     final distMeters = distanceMeters(prevPos, fix.position);
-    final effectiveDt = math.max(dtSec, 0.25);
+    // Keep a stationary anchor rather than averaging every noisy fix into
+    // the next one. A much better fix may correct a coarse starting point.
+    final atRest = _speedMps < 1.2;
+    final slow = reportedSpeed < (atRest ? 1.2 : 0.8);
+    final radius = (accuracy * 1.25).clamp(5.0, gpsMaximumMeters);
+    final betterLock =
+        atRest &&
+        _lastAccuracyM >= 20 &&
+        accuracy <= _lastAccuracyM * 0.5 &&
+        distMeters > 3 &&
+        distMeters <= _lastAccuracyM * 1.5;
+    // At a stop, require some actual travel before trusting a speed spike.
+    final hold =
+        !betterLock &&
+        ((slow && distMeters <= radius) ||
+            (atRest && distMeters <= math.min(radius, 5.0)));
 
-    // Reject single-fix teleportation spikes (e.g., multipath reflection jump).
-    final maxAllowedDist = math.max(
-      40.0,
-      _maxPlausibleSpeedMps * effectiveDt + accuracy + _lastAccuracyM,
+    // Use measured travel and uncertainty to reject even modest sideways
+    // jumps at city speeds. A second nearby fix can confirm a relocation.
+    final travel = math.max(_speedMps, reportedSpeed) * dtSec;
+    final allowed = math.max(
+      15.0,
+      travel + accuracy + _lastAccuracyM + 2 * dtSec * dtSec,
     );
-    if (distMeters > maxAllowedDist) {
-      final matchesPreviousOutlier =
-          _consecutiveOutliers >= 1 &&
-          _pendingOutlierPos != null &&
-          distanceMeters(_pendingOutlierPos!, fix.position) <=
-              math.max(55.0, accuracy * 2.5);
-      if (!matchesPreviousOutlier) {
-        _consecutiveOutliers++;
-        _pendingOutlierPos = fix.position;
-        return GpsFilterResult(
-          accepted: false,
-          filteredPosition: _filteredPos,
-          speedMps: _speedMps,
-        );
+    final suspect =
+        !hold && !betterLock && ((atRest && slow) || distMeters > allowed);
+    if (suspect) {
+      final age = _pendingOutlierTime == null
+          ? null
+          : fix.timestamp.difference(_pendingOutlierTime!).inMicroseconds / 1e6;
+      final pending = _pendingOutlierPos;
+      bool confirmed = false;
+      if (pending != null && age != null && age > 0 && age <= 5) {
+        final step = distanceMeters(pending, pos);
+        confirmed =
+            step <=
+            accuracy.clamp(6.0, 15.0) + math.max(2.0, reportedSpeed) * age;
+        // Some devices never report speed. Two consistent, forward steps
+        // can confirm real travel even when each exceeds the noise radius.
+        final firstDt = dtSec - age;
+        if (reportedSpeed == 0 &&
+            age >= .25 &&
+            firstDt >= .25 &&
+            step >= math.max(2.0, accuracy * .65)) {
+          final first = distanceMeters(prevPos, pending);
+          final initialSpeed = first / firstDt;
+          final nextSpeed = step / age;
+          if (math.max(initialSpeed, nextSpeed) <= _maxPlausibleSpeedMps &&
+              nextSpeed >= initialSpeed * .5 &&
+              nextSpeed <= initialSpeed * 2 &&
+              distMeters >= first + step * .8) {
+            confirmed = true;
+            reportedSpeed = nextSpeed;
+            inferredCourse = bearingDeg(pending, pos);
+          }
+        }
       }
-      // Confirmed re-lock at the new location (e.g., tunnel exit).
-      _consecutiveOutliers = 0;
-      _pendingOutlierPos = null;
-      _filteredPos = fix.position;
-      _displayPos = fix.position;
-      _velNorthMps = 0.0;
-      _velEastMps = 0.0;
-      _speedMps = reportedSpeed;
-      _varianceM2 = accuracy * accuracy;
-      _lastFixTime = fix.timestamp;
-      _lastAccuracyM = accuracy;
-      _routeSnapIndex = null;
-      _snappedToRoute = false;
-      return GpsFilterResult(
-        accepted: true,
-        filteredPosition: _filteredPos,
-        fusedHeadingDeg: validCourse ? normalizeAngleDeg(fix.headingDeg!) : null,
-        speedMps: _speedMps,
-        shouldSnapImmediately: true,
-      );
+      if (!confirmed) {
+        if (age == null || age > 0) {
+          _pendingOutlierTime = fix.timestamp;
+          _pendingOutlierPos = pos;
+        }
+        return rejected();
+      }
     }
-    _consecutiveOutliers = 0;
+    _pendingOutlierTime = null;
     _pendingOutlierPos = null;
 
-    // Large legitimate jump after a long gap -> snap cleanly instead of sliding across town.
-    if (dtSec > 8.0 || distMeters > 250.0) {
-      _filteredPos = fix.position;
-      _displayPos = fix.position;
-      _velNorthMps = 0.0;
-      _velEastMps = 0.0;
-      _speedMps = reportedSpeed;
-      _varianceM2 = accuracy * accuracy;
-      _lastFixTime = fix.timestamp;
-      _lastAccuracyM = accuracy;
-      _routeSnapIndex = null;
-      _snappedToRoute = false;
-      return GpsFilterResult(
-        accepted: true,
-        filteredPosition: _filteredPos,
-        fusedHeadingDeg:
-            (validCourse && reportedSpeed >= _gpsHeadingMinSpeedMps)
-                ? normalizeAngleDeg(fix.headingDeg!)
-                : null,
-        speedMps: _speedMps,
-        shouldSnapImmediately: true,
-      );
-    }
-
-    // Stationary drift deadband: prevent jitter while stopped at a light.
-    final stationaryThreshold = math.max(2.5, accuracy * 0.35);
-    if (reportedSpeed < 0.8 && distMeters < stationaryThreshold) {
-      _velNorthMps *= 0.25;
-      _velEastMps *= 0.25;
-      if ((_velNorthMps * _velNorthMps + _velEastMps * _velEastMps) < 0.04) {
-        _velNorthMps = 0.0;
-        _velEastMps = 0.0;
-      }
+    if (hold) {
+      _velNorthMps = 0;
+      _velEastMps = 0;
       _speedMps = 0.0;
+      _inferredSpeed = false;
       _lastFixTime = fix.timestamp;
-      _lastAccuracyM = accuracy;
+      // A coarse reading held at the same anchor cannot make the next
+      // precise fix look like a major improvement in the original lock.
+      _lastAccuracyM = math.min(_lastAccuracyM, accuracy);
       double? navHeading;
       if (isNavigating && activeRoute != null && activeRoute.length >= 2) {
-        navHeading = routeForwardBearingDeg(
-          activeRoute,
-          _filteredPos!,
-          lookaheadMeters: 28.0,
-          maxDistanceMeters: 80.0,
-        );
+        final nearest = _projectOntoRoute(activeRoute, _filteredPos!);
+        _routeSnapIndex = nearest?.segmentIndex;
+        navHeading = _bearingAhead(activeRoute, nearest, 28, 80);
         if (navHeading != null) {
           _targetHeadingDeg = navHeading;
           _displayHeadingDeg ??= navHeading;
@@ -433,6 +466,12 @@ class GpsTrackerSmoother {
         fusedHeadingDeg: navHeading,
         speedMps: 0.0,
       );
+    }
+
+    if (suspect || betterLock || dtSec > 8 || distMeters > 250) {
+      // Reuse initial route snapping and heading setup without extrapolating
+      // across a gap. A zero-speed correction must not create fake velocity.
+      return acquireLock();
     }
 
     // 1) Kalman predict step using prior velocity.
@@ -484,19 +523,24 @@ class GpsTrackerSmoother {
       _velNorthMps *= scale;
       _velEastMps *= scale;
     }
-    if (hasReportedSpeed) {
-      _speedMps = reportedSpeed < 0.5
-          ? reportedSpeed
-          : (reportedSpeed * 0.75 + dispSpeed * 0.25);
+    if (reportedSpeed > 0) _inferredSpeed = false;
+    if (_inferredSpeed || !hasReportedSpeed) {
+      _speedMps = dispSpeed.clamp(0.0, _maxPlausibleSpeedMps);
+    } else if (reportedSpeed < 0.5) {
+      // Trust a stop from a working speed sensor before the next frame.
+      _speedMps = 0;
+      _velNorthMps = 0;
+      _velEastMps = 0;
     } else {
-      _speedMps = dispSpeed;
+      _speedMps = reportedSpeed * 0.75 + dispSpeed * 0.25;
     }
 
     // 4) Optional route polyline snapping to cancel perpendicular GPS road jitter.
     double? routeBearing;
+    _RouteProjection? proj;
     _snappedToRoute = false;
     if (activeRoute != null && activeRoute.length >= 2) {
-      final proj = _projectOntoRoute(activeRoute, updatedPos);
+      proj = _projectOntoRoute(activeRoute, updatedPos);
       if (proj != null && proj.distanceMeters <= routeSnapMaxMeters) {
         const fullSnapMeters = 14.0;
         final double snapBlend;
@@ -523,16 +567,10 @@ class GpsTrackerSmoother {
     final double minHeadingSpeed = isNavigating ? 1.0 : _gpsHeadingMinSpeedMps;
     final double? navRouteBearing =
         (isNavigating && activeRoute != null && activeRoute.length >= 2)
-        ? (routeForwardBearingDeg(
-                activeRoute,
-                updatedPos,
-                lookaheadMeters: 28.0,
-                maxDistanceMeters: 80.0,
-              ) ??
-              routeBearing)
+        ? (_bearingAhead(activeRoute, proj, 28, 80) ?? routeBearing)
         : routeBearing;
     if (_speedMps >= minHeadingSpeed) {
-      if (validCourse) {
+      if (validCourse && reportedSpeed > 0) {
         fusedHeading = normalizeAngleDeg(fix.headingDeg!);
       } else if (distMeters >= 2.5) {
         fusedHeading = bearingDeg(prevPos, updatedPos);
@@ -579,28 +617,29 @@ class GpsTrackerSmoother {
   /// Accepts magnetometer compass readings when stationary or walking slowly.
   /// Ignored while moving fast or during active route navigation so phone twists
   /// and magnetic interference cannot make the map rotation jump.
-  void ingestCompassHeading(
+  bool ingestCompassHeading(
     double compassDeg, {
     required DateTime now,
     bool isNavigating = false,
   }) {
-    if (!compassDeg.isFinite) return;
+    if (!compassDeg.isFinite) return false;
     if (isNavigating && (_snappedToRoute || _targetHeadingDeg != null)) {
-      return;
+      return false;
     }
     final hasFreshFastGps =
         _speedMps >= _gpsHeadingMinSpeedMps &&
         _lastFixTime != null &&
         now.difference(_lastFixTime!).inMilliseconds < 3000;
-    if (hasFreshFastGps) return;
+    if (hasFreshFastGps) return false;
 
     final normalized = normalizeAngleDeg(compassDeg);
     if (_targetHeadingDeg != null &&
         shortestAngleDeltaDeg(_targetHeadingDeg!, normalized).abs() < 4.0) {
-      return;
+      return false;
     }
     _targetHeadingDeg = normalized;
     _displayHeadingDeg ??= normalized;
+    return true;
   }
 
   /// Advances the displayed puck position and heading by one render frame using

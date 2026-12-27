@@ -394,7 +394,9 @@ AdminBarangaySummary _summarizeBarangayBucket({
         approved++;
       case AdminReportStatus.rejected:
         rejected++;
+      case AdminReportStatus.fixed:
       case AdminReportStatus.deleted:
+      case AdminReportStatus.merged:
         continue;
     }
 

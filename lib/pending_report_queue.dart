@@ -174,7 +174,7 @@ class PendingReportQueue {
   ) async {
     directory.createSync(recursive: true);
     final id = const Uuid().v4();
-    final image = File(imagePath).copySync('${directory.path}/$id.image');
+    final image = await File(imagePath).copy('${directory.path}/$id.image');
     final file = File('${directory.path}/$id.json');
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     _writeAtomicJsonSync(file, {
@@ -273,6 +273,7 @@ class PendingReportQueue {
     String uid,
     Future<void> Function(Map<String, dynamic>) send, {
     String? targetId,
+    bool Function()? canContinue,
   }) async {
     if (_flushing) return 0;
     if (uid.trim().isEmpty) return 0;
@@ -288,6 +289,7 @@ class PendingReportQueue {
       }
 
       for (final entity in entities) {
+        if (canContinue != null && !canContinue()) break;
         Map<String, dynamic> rawItem;
         try {
           final decoded = jsonDecode(entity.readAsStringSync());

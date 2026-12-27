@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,17 +8,11 @@ import 'package:my_flutter_app/auth_screen.dart';
 import 'package:my_flutter_app/onboarding_screen.dart';
 import 'package:my_flutter_app/web_design.dart';
 
+import 'test_fonts.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  setUpAll(() async {
-    final font = File('C:/Windows/Fonts/arial.ttf');
-    final bytes = await font.readAsBytes();
-    for (final family in ['Roboto', 'monospace']) {
-      final loader = FontLoader(family)
-        ..addFont(Future.value(ByteData.sublistView(bytes)));
-      await loader.load();
-    }
-  });
+  setUpAll(loadTestFonts);
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -129,12 +122,12 @@ void main() {
         MaterialApp(home: OnboardingScreen(onComplete: () => completed = true)),
       );
       for (var page = 0; page < 4; page++) {
-        await tester.tap(find.text('NEXT'));
+        await tester.tap(find.text('Next'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(tester.takeException(), isNull);
       }
-      await tester.tap(find.text('GET STARTED'));
+      await tester.tap(find.textContaining('continue without permissions'));
       await tester.runAsync(() async {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       });

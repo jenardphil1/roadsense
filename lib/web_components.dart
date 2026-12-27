@@ -216,7 +216,11 @@ class StatusChip extends StatelessWidget {
 
   /// Builds straight from a Firestore `status` string.
   factory StatusChip.fromStatus(String? status, {bool dense = false}) =>
-      StatusChip(tone: WebDesign.toneOf(status), dense: dense);
+      StatusChip(
+        tone: WebDesign.toneOf(status),
+        label: status == 'fixed' ? 'Fixed' : null,
+        dense: dense,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -243,12 +247,15 @@ class StatusChip extends StatelessWidget {
             color: style.fg,
           ),
           const SizedBox(width: WebDesign.space1 + 2),
-          Text(
-            label ?? style.label,
-            style: theme.textTheme.labelMedium?.copyWith(
-              color: style.fg,
-              fontWeight: FontWeight.w700,
-              fontSize: dense ? 11 : 12,
+          Flexible(
+            child: Text(
+              label ?? style.label,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: style.fg,
+                fontWeight: FontWeight.w700,
+                fontSize: dense ? 11 : 12,
+              ),
             ),
           ),
         ],

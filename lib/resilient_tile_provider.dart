@@ -12,6 +12,8 @@ import 'package:latlong2/latlong.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'map_http.dart';
+
 /// Offline-capable, multi-host resilient tile provider for mobile [TileLayer].
 ///
 /// Key guarantees:
@@ -58,7 +60,7 @@ class ResilientTileProvider extends TileProvider {
   static const int _maxMemoryTiles = 128;
 
   final Map<TileCoordinates, _ResilientTileImageProvider> _fallbackKeys = {};
-  final Set<String> _prewarmRequestedKeys = {};
+  final Map<String, _TileDownload> _downloads = {};
   final Set<Future<void>> _pendingDiskWrites = {};
   Future<String?>? _cacheDirFuture;
   String? _resolvedCacheDir;
@@ -220,9 +222,7 @@ class ResilientTileProvider extends TileProvider {
     final latRad = clampedLat * math.pi / 180.0;
     final x = (((lng + 180.0) / 360.0) * n).floor().clamp(0, n - 1);
     final y =
-        ((1.0 -
-                    math.log(math.tan(latRad) + 1.0 / math.cos(latRad)) /
-                        math.pi) /
+        ((1.0 - math.log(math.tan(latRad) + 1.0 / math.cos(latRad)) / math.pi) /
                 2.0 *
                 n)
             .floor()
@@ -288,9 +288,9 @@ class ResilientTileProvider extends TileProvider {
     } catch (_) {}
   }
 
-  void _putMemory(String key, Uint8List bytes) {
+  void _putMemory(String key, Uint8List bytes, DateTime savedAt) {
     _memoryTiles.remove(key);
-    _memoryTiles[key] = (bytes: bytes, savedAt: DateTime.now());
+    _memoryTiles[key] = (bytes: bytes, savedAt: savedAt);
     while (_memoryTiles.length > _maxMemoryTiles) {
       _memoryTiles.remove(_memoryTiles.keys.first);
     }
@@ -330,7 +330,7 @@ class ResilientTileProvider extends TileProvider {
         modified = DateTime.now();
       }
       final isFresh = DateTime.now().difference(modified) < freshAge;
-      _putMemory(key, bytes);
+      _putMemory(key, bytes, modified);
       return (bytes: bytes, isFresh: isFresh);
     } catch (_) {
       return null;
@@ -339,7 +339,7 @@ class ResilientTileProvider extends TileProvider {
 
   void _scheduleTileDiskWrite(int z, int x, int y, Uint8List bytes) {
     if (_disposed || !isValidTileImageBytes(bytes)) return;
-    _putMemory(normalizedTileKey(z, x, y), bytes);
+    _putMemory(normalizedTileKey(z, x, y), bytes, DateTime.now());
     late final Future<void> writeFuture;
     writeFuture = _writeCachedTile(z, x, y, bytes).whenComplete(() {
       _pendingDiskWrites.remove(writeFuture);
@@ -348,8 +348,6 @@ class ResilientTileProvider extends TileProvider {
   }
 
   Future<void> _writeCachedTile(int z, int x, int y, Uint8List bytes) async {
-    if (_disposed || !isValidTileImageBytes(bytes)) return;
-    _putMemory(normalizedTileKey(z, x, y), bytes);
     final dir = await _ensureCacheDir();
     if (dir == null || _disposed) return;
     try {
@@ -391,25 +389,17 @@ class ResilientTileProvider extends TileProvider {
 
     final bool offline = isOfflineCheck?.call() ?? false;
     if (!offline && !isAborted && !_disposed) {
-      final fetched = await _fetchFromUrls(
-        candidateUrls: candidateUrls,
-        abortTrigger: abortTrigger,
-        isAbortedCheck: () => isAborted || _disposed,
+      final fetched = await _downloadTile(
+        coordinates,
+        candidateUrls,
+        abortTrigger,
       );
-      if (isAborted) {
-        return (
-          bytes: TileProvider.transparentImage,
-          isFallback: false,
-          aborted: true,
-        );
-      }
-      if (fetched != null) {
-        _scheduleTileDiskWrite(z, x, y, fetched);
+      if (fetched != null && !isAborted) {
         return (bytes: fetched, isFallback: false, aborted: false);
       }
     }
 
-    if (isAborted) {
+    if (isAborted || _disposed) {
       return (
         bytes: TileProvider.transparentImage,
         isFallback: false,
@@ -433,9 +423,54 @@ class ResilientTileProvider extends TileProvider {
     return (bytes: gridBytes, isFallback: true, aborted: false);
   }
 
+  // Visible tiles and route prewarming can overlap. Only the last reader
+  // leaving should stop a shared request.
+  Future<Uint8List?> _downloadTile(
+    TileCoordinates tile,
+    List<String> urls,
+    Future<void>? cancel,
+  ) async {
+    final key = normalizedTileKey(tile.z, tile.x, tile.y);
+    final download = _downloads.putIfAbsent(key, _TileDownload.new);
+    download.readers++;
+    if (download.readers == 1) {
+      download.result =
+          _fetchFromUrls(
+            candidateUrls: urls,
+            abortTrigger: download.abort.future,
+            isAbortedCheck: () =>
+                download.abort.isCompleted ||
+                _disposed ||
+                (isOfflineCheck?.call() ?? false),
+          ).then((bytes) {
+            if (bytes != null && !download.abort.isCompleted) {
+              _scheduleTileDiskWrite(tile.z, tile.x, tile.y, bytes);
+            }
+            return bytes;
+          });
+    }
+    var cancelled = false;
+    try {
+      if (cancel == null) return await download.result;
+      return await Future.any([
+        download.result,
+        cancel.then<Uint8List?>((_) {
+          cancelled = true;
+          return null;
+        }),
+      ]);
+    } finally {
+      download.readers--;
+      if (download.readers == 0) {
+        _downloads.remove(key);
+        if (cancelled && !download.abort.isCompleted) download.abort.complete();
+      }
+    }
+  }
+
   Future<Uint8List?> _fetchFromUrls({
     required List<String> candidateUrls,
-    required Future<void>? abortTrigger,
+    required Future<void> abortTrigger,
     required bool Function() isAbortedCheck,
   }) async {
     for (final rawUrl in candidateUrls) {
@@ -454,20 +489,13 @@ class ResilientTileProvider extends TileProvider {
           if (!headers.containsKey('User-Agent'))
             'User-Agent': 'RoadSenseAI/1.0 (com.example.my_flutter_app)',
         };
-        final responseFuture = _httpClient
-            .get(uri, headers: reqHeaders)
-            .timeout(requestTimeout);
-        final http.Response response;
-        if (abortTrigger != null) {
-          final result = await Future.any<http.Response?>([
-            responseFuture,
-            abortTrigger.then((_) => null),
-          ]);
-          if (result == null || isAbortedCheck()) return null;
-          response = result;
-        } else {
-          response = await responseFuture;
-        }
+        final response = await getMapResponse(
+          _httpClient,
+          uri,
+          headers: reqHeaders,
+          timeout: requestTimeout,
+          cancel: abortTrigger,
+        );
         if (response.statusCode == 200 &&
             isValidTileImageBytes(response.bodyBytes)) {
           return response.bodyBytes;
@@ -504,12 +532,7 @@ class ResilientTileProvider extends TileProvider {
         final subY = y % scale;
         final tileW = srcImage.width / scale;
         final tileH = srcImage.height / scale;
-        final srcRect = Rect.fromLTWH(
-          subX * tileW,
-          subY * tileH,
-          tileW,
-          tileH,
-        );
+        final srcRect = Rect.fromLTWH(subX * tileW, subY * tileH, tileW, tileH);
 
         final recorder = ui.PictureRecorder();
         final canvas = ui.Canvas(recorder);
@@ -557,8 +580,16 @@ class ResilientTileProvider extends TileProvider {
       final majorGrid = ui.Paint()
         ..color = const ui.Color(0xFFCBD5E1)
         ..strokeWidth = 1.2;
-      canvas.drawLine(const ui.Offset(0, 0), const ui.Offset(256, 0), majorGrid);
-      canvas.drawLine(const ui.Offset(0, 0), const ui.Offset(0, 256), majorGrid);
+      canvas.drawLine(
+        const ui.Offset(0, 0),
+        const ui.Offset(256, 0),
+        majorGrid,
+      );
+      canvas.drawLine(
+        const ui.Offset(0, 0),
+        const ui.Offset(0, 256),
+        majorGrid,
+      );
 
       picture = recorder.endRecording();
       image = await picture.toImage(256, 256);
@@ -605,7 +636,7 @@ class ResilientTileProvider extends TileProvider {
         }
       }
     }
-    await _prewarmTileList(coords, maxNewTiles: maxNewTiles);
+    await _prewarmTiles(coords, maxNewTiles: maxNewTiles);
   }
 
   /// Pre-caches tiles along a planned route polyline at street-level zoom so
@@ -622,47 +653,43 @@ class ResilientTileProvider extends TileProvider {
         (isOfflineCheck?.call() ?? false)) {
       return;
     }
-    final coords = <TileCoordinates>[];
-    final seen = <String>{};
-    for (int i = 0; i < routePoints.length; i++) {
-      final pt = routePoints[i];
-      for (final z in [zoom - 1, zoom]) {
-        final (tx, ty) = latLngToTile(pt.latitude, pt.longitude, z);
-        final key = normalizedTileKey(z, tx, ty);
-        if (seen.add(key)) {
-          coords.add(TileCoordinates(tx, ty, z));
+    // Generate only enough of a long route to fill the download budget.
+    Iterable<TileCoordinates> routeTiles() sync* {
+      final seen = <TileCoordinates>{};
+      for (final point in routePoints) {
+        for (var z = zoom - 1; z <= zoom; z++) {
+          final (x, y) = latLngToTile(point.latitude, point.longitude, z);
+          final tile = TileCoordinates(x, y, z);
+          if (seen.add(tile)) yield tile;
         }
       }
     }
-    await _prewarmTileList(coords, maxNewTiles: maxNewTiles);
+
+    await _prewarmTiles(routeTiles(), maxNewTiles: maxNewTiles);
   }
 
-  Future<void> _prewarmTileList(
-    List<TileCoordinates> coords, {
+  Future<void> _prewarmTiles(
+    Iterable<TileCoordinates> coords, {
     required int maxNewTiles,
   }) async {
-    int fetchedCount = 0;
+    if (maxNewTiles <= 0) return;
+    int attempts = 0;
     for (final c in coords) {
-      if (_disposed ||
-          fetchedCount >= maxNewTiles ||
-          (isOfflineCheck?.call() ?? false)) {
+      if (_disposed || (isOfflineCheck?.call() ?? false)) {
         return;
       }
-      final key = normalizedTileKey(c.z, c.x, c.y);
-      if (!_prewarmRequestedKeys.add(key)) continue;
       final existing = await _readCachedTile(c.z, c.x, c.y);
       if (existing != null && existing.isFresh) continue;
       final primary =
           'https://mt${(c.x + c.y) & 3}.google.com/vt/lyrs=m&x=${c.x}&y=${c.y}&z=${c.z}';
-      final bytes = await _fetchFromUrls(
-        candidateUrls: candidateUrlsForTile(c, primary),
-        abortTrigger: null,
-        isAbortedCheck: () => _disposed || (isOfflineCheck?.call() ?? false),
+      // Count misses too. Stop speculative traffic when every host failed.
+      attempts++;
+      final bytes = await _downloadTile(
+        c,
+        candidateUrlsForTile(c, primary),
+        null,
       );
-      if (bytes != null && !_disposed) {
-        await _writeCachedTile(c.z, c.x, c.y, bytes);
-        fetchedCount++;
-      }
+      if (bytes == null || attempts >= maxNewTiles) return;
     }
   }
 
@@ -670,6 +697,9 @@ class ResilientTileProvider extends TileProvider {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    for (final download in _downloads.values) {
+      download.abort.complete();
+    }
     _networkSemaphore.cancelAll();
     _fallbackKeys.clear();
     _memoryTiles.clear();
@@ -756,6 +786,12 @@ class _ResilientTileImageProvider
 
   @override
   int get hashCode => Object.hash(identityHashCode(provider), coordinates);
+}
+
+class _TileDownload {
+  final abort = Completer<void>();
+  late final Future<Uint8List?> result;
+  int readers = 0;
 }
 
 class _AsyncSemaphore {

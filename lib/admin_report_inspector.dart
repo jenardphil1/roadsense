@@ -1,3 +1,5 @@
+import 'report_repair_button.dart';
+import 'report_status.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
@@ -6,6 +8,7 @@ import 'admin_report_query.dart';
 import 'admin_shared_widgets.dart';
 import 'approval_priority.dart';
 import 'cloud_service.dart';
+import 'dpwh_standards.dart';
 import 'web_components.dart';
 import 'web_design.dart';
 
@@ -81,6 +84,7 @@ void showAdminFullScreenPhoto(
                     child: Center(
                       child: Image.network(
                         imageUrl,
+                        webHtmlElementStrategy: WebHtmlElementStrategy.fallback,
                         fit: BoxFit.contain,
                         errorBuilder: (_, _, _) => const Column(
                           mainAxisSize: MainAxisSize.min,
@@ -115,9 +119,11 @@ Future<void> showAdminReportInspectorModal(
   BuildContext context, {
   required AdminReportRow row,
   required ReportPriority? priority,
-  required void Function(LatLng location, AdminReportRow row) onLocateOnMap,
+  void Function(LatLng location, AdminReportRow row)? onLocateOnMap,
   Future<void> Function(AdminReportRow row)? onSoftDelete,
   void Function(AdminReportRow row, AdminReportStatus nextStatus)? onMutated,
+  VoidCallback? onOpenDuplicates,
+  void Function(AdminReportRow row)? onFilterByReporter,
 }) {
   return showDialog<void>(
     context: context,
@@ -142,10 +148,12 @@ Future<void> showAdminReportInspectorModal(
               priority: priority,
               isModal: true,
               onClose: () => Navigator.of(ctx).pop(),
-              onLocateOnMap: (loc, target) {
-                Navigator.of(ctx).pop();
-                onLocateOnMap(loc, target);
-              },
+              onLocateOnMap: onLocateOnMap == null
+                  ? null
+                  : (loc, target) {
+                      Navigator.of(ctx).pop();
+                      onLocateOnMap(loc, target);
+                    },
               onSoftDelete: (target) async {
                 Navigator.of(ctx).pop();
                 if (onSoftDelete != null) {
@@ -153,6 +161,18 @@ Future<void> showAdminReportInspectorModal(
                 }
               },
               onMutated: onMutated,
+              onOpenDuplicates: onOpenDuplicates == null
+                  ? null
+                  : () {
+                      Navigator.of(ctx).pop();
+                      onOpenDuplicates();
+                    },
+              onFilterByReporter: onFilterByReporter == null
+                  ? null
+                  : (target) {
+                      Navigator.of(ctx).pop();
+                      onFilterByReporter(target);
+                    },
             ),
           ),
         ),
@@ -168,10 +188,12 @@ class AdminReportInspectorPanel extends StatefulWidget {
   final ReportPriority? priority;
   final bool isModal;
   final VoidCallback onClose;
-  final void Function(LatLng location, AdminReportRow row) onLocateOnMap;
+  final void Function(LatLng location, AdminReportRow row)? onLocateOnMap;
   final Future<void> Function(AdminReportRow row)? onSoftDelete;
   final void Function(AdminReportRow row, AdminReportStatus nextStatus)?
   onMutated;
+  final VoidCallback? onOpenDuplicates;
+  final void Function(AdminReportRow row)? onFilterByReporter;
 
   const AdminReportInspectorPanel({
     super.key,
@@ -182,6 +204,8 @@ class AdminReportInspectorPanel extends StatefulWidget {
     this.isModal = false,
     this.onSoftDelete,
     this.onMutated,
+    this.onOpenDuplicates,
+    this.onFilterByReporter,
   });
 
   @override
@@ -189,9 +213,80 @@ class AdminReportInspectorPanel extends StatefulWidget {
       _AdminReportInspectorPanelState();
 }
 
+class _InspectorPhotoEntry {
+  final String imageUrl;
+  final String label;
+  final String subtitle;
+
+  const _InspectorPhotoEntry({
+    required this.imageUrl,
+    required this.label,
+    required this.subtitle,
+  });
+}
+
 class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
   bool _busy = false;
   String? _actionError;
+  int _selectedPhotoIndex = 0;
+
+  @override
+  void didUpdateWidget(covariant AdminReportInspectorPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.row.id != widget.row.id) {
+      _selectedPhotoIndex = 0;
+    }
+  }
+
+  List<_InspectorPhotoEntry> _collectPhotos(AdminReportRow r) {
+    final photos = <_InspectorPhotoEntry>[];
+    final repair = RepairPhotos.fromMap(r.rawData);
+    if (r.hasPhoto) {
+      photos.add(
+        _InspectorPhotoEntry(
+          imageUrl: r.imageUrl,
+          label: repair.hasEvidence && repair.before == r.imageUrl
+              ? 'Before repair • Report photo'
+              : 'Primary photo • ${r.defectLabel}',
+          subtitle: '${r.displayLocation} • ${r.reporterName}',
+        ),
+      );
+    }
+    for (final (label, url) in [
+      if (repair.before != r.imageUrl) ('Before repair', repair.before),
+      ('After repair', repair.after),
+    ]) {
+      if (url.isEmpty) continue;
+      photos.add(
+        _InspectorPhotoEntry(
+          imageUrl: url,
+          label: label,
+          subtitle: r.displayLocation,
+        ),
+      );
+    }
+    var angleIdx = 2;
+    for (final ev in r.combinedEvidence) {
+      if (!ev.hasPhoto) continue;
+      final evShort = ev.sourceReportId.length > 6
+          ? ev.sourceReportId.substring(0, 6).toUpperCase()
+          : ev.sourceReportId.toUpperCase();
+      final defect = ev.defectLabel.isNotEmpty
+          ? ev.defectLabel
+          : 'Combined angle';
+      photos.add(
+        _InspectorPhotoEntry(
+          imageUrl: ev.imageUrl,
+          label: 'Angle $angleIdx (#$evShort • $defect)',
+          subtitle:
+              '${ev.reporterName.isNotEmpty ? ev.reporterName : 'Surveyor'}'
+              '${ev.distanceMeters != null ? ' • ${ev.distanceMeters!.toStringAsFixed(1)} m away' : ''}',
+        ),
+      );
+      angleIdx++;
+    }
+    return photos;
+  }
 
   Future<void> _changeStatus(
     AdminReportStatus targetStatus, {
@@ -282,6 +377,7 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final r = widget.row;
+    final isArchived = r.status == AdminReportStatus.deleted;
     final p = widget.priority;
     final dupCount = p?.duplicateIds.length ?? 0;
 
@@ -366,102 +462,237 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Photo Viewer
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(WebDesign.radiusMd),
-                    child: Container(
-                      height: 205,
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        color: WebDesign.sunken(isDark),
-                        border: Border.all(color: WebDesign.border(isDark)),
-                        borderRadius: BorderRadius.circular(WebDesign.radiusMd),
-                      ),
-                      child: r.hasPhoto
-                          ? Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                Image.network(
-                                  r.imageUrl,
-                                  fit: BoxFit.cover,
-                                  loadingBuilder: (_, child, progress) {
-                                    if (progress == null) return child;
-                                    return const Center(
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    );
-                                  },
-                                  errorBuilder: (_, _, _) => Center(
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
+                  // Multi-Angle Photo Viewer
+                  Builder(
+                    builder: (context) {
+                      final photos = _collectPhotos(r);
+                      final safeIdx = photos.isEmpty
+                          ? 0
+                          : _selectedPhotoIndex.clamp(0, photos.length - 1);
+                      final current = photos.isEmpty ? null : photos[safeIdx];
+
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(
+                              WebDesign.radiusMd,
+                            ),
+                            child: Container(
+                              height: 205,
+                              width: double.infinity,
+                              decoration: BoxDecoration(
+                                color: WebDesign.sunken(isDark),
+                                border: Border.all(
+                                  color: WebDesign.border(isDark),
+                                ),
+                                borderRadius: BorderRadius.circular(
+                                  WebDesign.radiusMd,
+                                ),
+                              ),
+                              child: current != null
+                                  ? Stack(
+                                      fit: StackFit.expand,
                                       children: [
-                                        Icon(
-                                          Icons.broken_image_outlined,
-                                          size: 36,
-                                          color: WebDesign.textMuted(isDark),
+                                        Image.network(
+                                          current.imageUrl,
+                                          webHtmlElementStrategy:
+                                              WebHtmlElementStrategy.fallback,
+                                          fit: BoxFit.cover,
+                                          loadingBuilder: (_, child, progress) {
+                                            if (progress == null) return child;
+                                            return const Center(
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                              ),
+                                            );
+                                          },
+                                          errorBuilder: (_, _, _) => Center(
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.broken_image_outlined,
+                                                  size: 36,
+                                                  color: WebDesign.textMuted(
+                                                    isDark,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 6),
+                                                Text(
+                                                  'Evidence image could not load',
+                                                  style:
+                                                      theme.textTheme.bodySmall,
+                                                ),
+                                              ],
+                                            ),
+                                          ),
                                         ),
-                                        const SizedBox(height: 6),
-                                        Text(
-                                          'Evidence image could not load',
-                                          style: theme.textTheme.bodySmall,
+                                        if (photos.length > 1)
+                                          Positioned(
+                                            left: 8,
+                                            top: 8,
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                    vertical: 4,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: Colors.black.withValues(
+                                                  alpha: 0.72,
+                                                ),
+                                                borderRadius:
+                                                    BorderRadius.circular(
+                                                      WebDesign.radiusSm,
+                                                    ),
+                                              ),
+                                              child: Text(
+                                                'Photo ${safeIdx + 1} of ${photos.length} • ${current.label}',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        Positioned(
+                                          right: 8,
+                                          bottom: 8,
+                                          child: ElevatedButton.icon(
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor: Colors.black
+                                                  .withValues(alpha: 0.72),
+                                              foregroundColor: Colors.white,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 10,
+                                                    vertical: 6,
+                                                  ),
+                                              minimumSize: const Size(0, 36),
+                                            ),
+                                            onPressed: () =>
+                                                showAdminFullScreenPhoto(
+                                                  context,
+                                                  imageUrl: current.imageUrl,
+                                                  title:
+                                                      'Report #${r.shortId} • ${current.label}',
+                                                  subtitle: current.subtitle,
+                                                ),
+                                            icon: const Icon(
+                                              Icons.zoom_in_rounded,
+                                              size: 16,
+                                            ),
+                                            label: const Text(
+                                              'Inspect photo',
+                                              style: TextStyle(fontSize: 12),
+                                            ),
+                                          ),
                                         ),
                                       ],
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  right: 8,
-                                  bottom: 8,
-                                  child: ElevatedButton.icon(
-                                    style: ElevatedButton.styleFrom(
-                                      backgroundColor: Colors.black.withValues(
-                                        alpha: 0.72,
+                                    )
+                                  : Center(
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.image_not_supported_outlined,
+                                            size: 32,
+                                            color: WebDesign.textMuted(isDark),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Text(
+                                            'No photo evidence attached',
+                                            style: theme.textTheme.bodySmall,
+                                          ),
+                                        ],
                                       ),
-                                      foregroundColor: Colors.white,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 6,
+                                    ),
+                            ),
+                          ),
+                          if (photos.length > 1) ...[
+                            const SizedBox(height: 8),
+                            SizedBox(
+                              height: 54,
+                              child: ListView.separated(
+                                scrollDirection: Axis.horizontal,
+                                itemCount: photos.length,
+                                separatorBuilder: (_, _) =>
+                                    const SizedBox(width: 8),
+                                itemBuilder: (context, idx) {
+                                  final selected = idx == safeIdx;
+                                  return GestureDetector(
+                                    onTap: () => setState(
+                                      () => _selectedPhotoIndex = idx,
+                                    ),
+                                    child: Container(
+                                      width: 72,
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(
+                                          WebDesign.radiusSm,
+                                        ),
+                                        border: Border.all(
+                                          color: selected
+                                              ? WebDesign.brand(isDark)
+                                              : WebDesign.border(isDark),
+                                          width: selected ? 2 : 1,
+                                        ),
                                       ),
-                                      minimumSize: const Size(0, 36),
+                                      clipBehavior: Clip.antiAlias,
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          Image.network(
+                                            photos[idx].imageUrl,
+                                            fit: BoxFit.cover,
+                                            webHtmlElementStrategy:
+                                                WebHtmlElementStrategy.fallback,
+                                            errorBuilder: (_, _, _) =>
+                                                const Icon(
+                                                  Icons.broken_image_outlined,
+                                                  size: 16,
+                                                ),
+                                          ),
+                                          Positioned(
+                                            left: 3,
+                                            bottom: 3,
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 4,
+                                                    vertical: 1,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: Colors.black.withValues(
+                                                  alpha: 0.72,
+                                                ),
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                idx == 0
+                                                    ? 'Main'
+                                                    : 'A${idx + 1}',
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 9.5,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
-                                    onPressed: () => showAdminFullScreenPhoto(
-                                      context,
-                                      imageUrl: r.imageUrl,
-                                      title:
-                                          'Report #${r.shortId} • ${r.defectLabel}',
-                                      subtitle: r.displayLocation,
-                                    ),
-                                    icon: const Icon(
-                                      Icons.zoom_in_rounded,
-                                      size: 16,
-                                    ),
-                                    label: const Text(
-                                      'Inspect photo',
-                                      style: TextStyle(fontSize: 12),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            )
-                          : Center(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.image_not_supported_outlined,
-                                    size: 32,
-                                    color: WebDesign.textMuted(isDark),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    'No photo evidence attached',
-                                    style: theme.textTheme.bodySmall,
-                                  ),
-                                ],
+                                  );
+                                },
                               ),
                             ),
-                    ),
+                          ],
+                        ],
+                      );
+                    },
                   ),
 
                   const SizedBox(height: WebDesign.space4),
@@ -483,26 +714,39 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
                           ).outline,
                         ),
                       ),
-                      child: Row(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(
-                            Icons.layers_outlined,
-                            size: 18,
-                            color: WebDesign.statusStyle(
-                              StatusTone.pending,
-                              isDark,
-                            ).fg,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              '$dupCount other pending report(s) lie within 25 m — check for duplicate physical defect before publishing twice.',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: WebDesign.textPrimary(isDark),
-                                fontWeight: FontWeight.w600,
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.layers_outlined,
+                                size: 18,
+                                color: WebDesign.statusStyle(
+                                  StatusTone.pending,
+                                  isDark,
+                                ).fg,
                               ),
-                            ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '$dupCount other pending report(s) lie within 25 m — review side-by-side in Duplicates & Combine to merge different angles or keep separate.',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: WebDesign.textPrimary(isDark),
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
+                          if (widget.onOpenDuplicates != null) ...[
+                            const SizedBox(height: 6),
+                            TextButton.icon(
+                              onPressed: widget.onOpenDuplicates,
+                              icon: const Icon(Icons.compare_rounded, size: 15),
+                              label: const Text('Open Duplicates & Combine'),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -555,6 +799,29 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
                   const Eyebrow('Distress & Evidence Metrics'),
                   const SizedBox(height: WebDesign.space2),
                   AdminDefectPill(row: r),
+                  if (r.additionalDefectClasses.isNotEmpty ||
+                      r.combinedEvidence.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        if (r.combinedEvidence.isNotEmpty)
+                          StatusChip(
+                            tone: StatusTone.info,
+                            label:
+                                'Combined +${r.combinedEvidence.length} angle(s)',
+                            dense: true,
+                          ),
+                        for (final extra in r.additionalDefectClasses)
+                          StatusChip(
+                            tone: StatusTone.approved,
+                            label: '+ $extra',
+                            dense: true,
+                          ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: WebDesign.space3),
 
                   LayoutBuilder(
@@ -590,20 +857,6 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
                           SizedBox(
                             width: boxWidth,
                             child: _MetricFactBox(
-                              title: 'DPWH Recommended Solution',
-                              subtitle:
-                                  'Target response: ${r.responseTime} • ${r.dpwhCode}',
-                              child: Text(
-                                r.correctiveMeasure,
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  color: WebDesign.brandOnSurface(isDark),
-                                ),
-                              ),
-                            ),
-                          ),
-                          SizedBox(
-                            width: boxWidth,
-                            child: _MetricFactBox(
                               title: 'Approval priority',
                               subtitle: p != null
                                   ? (p.reasons.isNotEmpty
@@ -622,34 +875,76 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
                   ),
 
                   const SizedBox(height: WebDesign.space4),
-                  const Eyebrow('Corrective Measure & Observations'),
+                  const Eyebrow('Recommended Action & Observations'),
                   const SizedBox(height: WebDesign.space2),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(WebDesign.space3),
-                    decoration: BoxDecoration(
-                      color: WebDesign.sunken(isDark),
-                      borderRadius: BorderRadius.circular(WebDesign.radiusMd),
-                      border: Border.all(color: WebDesign.border(isDark)),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          r.correctiveMeasure,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: WebDesign.textPrimary(isDark),
-                            fontWeight: FontWeight.w500,
+                  Builder(
+                    builder: (context) {
+                      final extraActions =
+                          <({String defect, String measure})>[];
+                      final seenMeasures = <String>{
+                        r.correctiveMeasure.trim().toLowerCase(),
+                      };
+                      for (final extra in r.additionalDefectClasses) {
+                        final cls = DpwhStandards.tryClassify(extra);
+                        if (cls != null &&
+                            seenMeasures.add(
+                              cls.correctiveMeasure.trim().toLowerCase(),
+                            )) {
+                          extraActions.add((
+                            defect: cls.name,
+                            measure: cls.correctiveMeasure,
+                          ));
+                        }
+                      }
+                      return Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(WebDesign.space3),
+                        decoration: BoxDecoration(
+                          color: WebDesign.sunken(isDark),
+                          borderRadius: BorderRadius.circular(
+                            WebDesign.radiusMd,
                           ),
+                          border: Border.all(color: WebDesign.border(isDark)),
                         ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Defect instances in frame: ${r.potholeCount}'
-                          '${r.defectClass != null ? ' (${r.defectClass!.unit})' : ''}',
-                          style: theme.textTheme.bodySmall,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              r.correctiveMeasure,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: WebDesign.brandOnSurface(isDark),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            for (final item in extraActions) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                'Additional (${item.defect}): ${item.measure}',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: WebDesign.textPrimary(isDark),
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 6),
+                            Text(
+                              'Target response: ${r.responseTime} • Defect instances in frame: ${r.potholeCount}'
+                              '${r.defectClass != null ? ' (${r.defectClass!.unit})' : ''}',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                            if (r.note.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                'Reporter note: ${r.note}',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: WebDesign.textPrimary(isDark),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                      ],
-                    ),
+                      );
+                    },
                   ),
 
                   const SizedBox(height: WebDesign.space4),
@@ -670,7 +965,9 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
                           CoordinatePill(
                             latitude: r.location!.latitude,
                             longitude: r.location!.longitude,
-                            onTap: () => widget.onLocateOnMap(r.location!, r),
+                            onTap: widget.onLocateOnMap == null
+                                ? null
+                                : () => widget.onLocateOnMap!(r.location!, r),
                           )
                         else
                           Text(
@@ -686,6 +983,19 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
                             if (r.province.isNotEmpty) r.province,
                           ].join(', '),
                         ),
+                        if (r.streetName.isNotEmpty)
+                          _AuditLine(label: 'Street', value: r.streetName),
+                        if (isArchived && r.formattedAddress.isNotEmpty)
+                          _AuditLine(
+                            label: 'Address',
+                            value: r.formattedAddress,
+                          ),
+                        if (isArchived && r.gpsAccuracyMeters != null)
+                          _AuditLine(
+                            label: 'GPS accuracy',
+                            value:
+                                '±${r.gpsAccuracyMeters!.toStringAsFixed(1)} m',
+                          ),
                         _AuditLine(
                           label: 'Submitted',
                           value:
@@ -696,7 +1006,36 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
                           value: r.reporterEmail.isNotEmpty
                               ? '${r.reporterName} (${r.reporterEmail})'
                               : r.reporterName,
+                          onTap:
+                              widget.onFilterByReporter != null &&
+                                  (r.reporterUid.isNotEmpty ||
+                                      r.reporterEmail.isNotEmpty)
+                              ? () => widget.onFilterByReporter!(r)
+                              : null,
+                          tooltip: 'View all reports by this reporter',
                         ),
+                        if (isArchived) ...[
+                          _AuditLine(label: 'Report ID', value: r.id),
+                          _AuditLine(
+                            label: 'Moved to Trash',
+                            value: formatAdminAbsoluteTimestamp(
+                              r.deletedAt?.toLocal(),
+                            ),
+                          ),
+                          if (r.deletedBy.isNotEmpty)
+                            _AuditLine(label: 'Moved by', value: r.deletedBy),
+                          _AuditLine(
+                            label: 'Previous status',
+                            value: AdminReportStatus.fromRaw(
+                              r.previousStatus,
+                            ).label,
+                          ),
+                          if (r.mergedIntoId.isNotEmpty)
+                            _AuditLine(
+                              label: 'Combined into',
+                              value: r.mergedIntoId,
+                            ),
+                        ],
                         if (r.moderatedAt != null)
                           _AuditLine(
                             label: 'Last moderated',
@@ -774,87 +1113,100 @@ class _AdminReportInspectorPanelState extends State<AdminReportInspectorPanel> {
             ),
           ),
 
-          // Action Footer
-          Divider(height: 1, color: WebDesign.border(isDark)),
-          Padding(
-            padding: const EdgeInsets.all(WebDesign.space3),
-            child: Wrap(
-              spacing: WebDesign.space2,
-              runSpacing: WebDesign.space2,
-              alignment: WrapAlignment.end,
-              children: [
-                if (r.hasValidCoordinates)
-                  OutlinedButton.icon(
-                    onPressed: _busy
-                        ? null
-                        : () => widget.onLocateOnMap(r.location!, r),
-                    icon: const Icon(Icons.my_location_rounded, size: 16),
-                    label: const Text('Focus map'),
-                  ),
-                OutlinedButton.icon(
-                  onPressed: _busy ? null : _handleEdit,
-                  icon: const Icon(Icons.edit_outlined, size: 16),
-                  label: const Text('Edit'),
-                ),
-                if (r.status != AdminReportStatus.approved)
-                  ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: WebDesign.approveAction,
-                      foregroundColor: Colors.white,
+          // Archived reports use the actions on the Trash page.
+          if (!isArchived) ...[
+            Divider(height: 1, color: WebDesign.border(isDark)),
+            Padding(
+              padding: const EdgeInsets.all(WebDesign.space3),
+              child: Wrap(
+                spacing: WebDesign.space2,
+                runSpacing: WebDesign.space2,
+                alignment: WrapAlignment.end,
+                children: [
+                  if (r.hasValidCoordinates && widget.onLocateOnMap != null)
+                    OutlinedButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => widget.onLocateOnMap!(r.location!, r),
+                      icon: const Icon(Icons.my_location_rounded, size: 16),
+                      label: const Text('Focus map'),
                     ),
-                    onPressed: _busy
-                        ? null
-                        : () => _changeStatus(AdminReportStatus.approved),
-                    icon: _busy
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _handleEdit,
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    label: const Text('Edit'),
+                  ),
+                  if (r.status == AdminReportStatus.approved ||
+                      r.status == AdminReportStatus.fixed)
+                    ReportRepairButton(
+                      key: ValueKey(r.id),
+                      reportId: r.id,
+                      originalPhoto: r.imageUrl,
+                      fixed: r.status == AdminReportStatus.fixed,
+                      enabled: !_busy,
+                      onSaved: widget.onClose,
+                    ),
+                  if (r.status != AdminReportStatus.approved &&
+                      r.status != AdminReportStatus.fixed)
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: WebDesign.approveAction,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: _busy
+                          ? null
+                          : () => _changeStatus(AdminReportStatus.approved),
+                      icon: _busy
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(
+                              Icons.check_circle_outline_rounded,
+                              size: 16,
                             ),
-                          )
-                        : const Icon(
-                            Icons.check_circle_outline_rounded,
-                            size: 16,
-                          ),
-                    label: Text(
-                      r.status == AdminReportStatus.rejected
-                          ? 'Re-approve'
-                          : 'Approve',
+                      label: Text(
+                        r.status == AdminReportStatus.rejected
+                            ? 'Re-approve'
+                            : 'Approve',
+                      ),
                     ),
-                  ),
-                if (r.status != AdminReportStatus.rejected)
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: WebDesign.danger(isDark),
-                      side: BorderSide(color: WebDesign.danger(isDark)),
+                  if (r.status != AdminReportStatus.rejected &&
+                      r.status != AdminReportStatus.fixed)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: WebDesign.danger(isDark),
+                        side: BorderSide(color: WebDesign.danger(isDark)),
+                      ),
+                      onPressed: _busy ? null : _handleReject,
+                      icon: const Icon(Icons.cancel_outlined, size: 16),
+                      label: const Text('Reject'),
                     ),
-                    onPressed: _busy ? null : _handleReject,
-                    icon: const Icon(Icons.cancel_outlined, size: 16),
-                    label: const Text('Reject'),
-                  ),
-                if (r.status == AdminReportStatus.approved)
-                  OutlinedButton.icon(
-                    onPressed: _busy
-                        ? null
-                        : () => _changeStatus(AdminReportStatus.pending),
-                    icon: const Icon(Icons.undo_rounded, size: 16),
-                    label: const Text('Return to pending'),
-                  ),
-                if (widget.onSoftDelete != null &&
-                    r.status != AdminReportStatus.deleted)
-                  TextButton.icon(
-                    style: TextButton.styleFrom(
-                      foregroundColor: WebDesign.textSecondary(isDark),
+                  if (r.status == AdminReportStatus.approved)
+                    OutlinedButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _changeStatus(AdminReportStatus.pending),
+                      icon: const Icon(Icons.undo_rounded, size: 16),
+                      label: const Text('Return to pending'),
                     ),
-                    onPressed: _busy ? null : _handleDelete,
-                    icon: const Icon(Icons.delete_outline_rounded, size: 16),
-                    label: const Text('Trash'),
-                  ),
-              ],
+                  if (widget.onSoftDelete != null)
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        foregroundColor: WebDesign.textSecondary(isDark),
+                      ),
+                      onPressed: _busy ? null : _handleDelete,
+                      icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                      label: const Text('Trash'),
+                    ),
+                ],
+              ),
             ),
-          ),
+          ],
         ],
       ),
     );
@@ -905,13 +1257,60 @@ class _MetricFactBox extends StatelessWidget {
 class _AuditLine extends StatelessWidget {
   final String label;
   final String value;
+  final VoidCallback? onTap;
+  final String? tooltip;
 
-  const _AuditLine({required this.label, required this.value});
+  const _AuditLine({
+    required this.label,
+    required this.value,
+    this.onTap,
+    this.tooltip,
+  });
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     if (value.trim().isEmpty) return const SizedBox.shrink();
+    final content = onTap == null
+        ? Text(
+            value,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: WebDesign.textPrimary(isDark),
+              fontWeight: FontWeight.w500,
+            ),
+          )
+        : Tooltip(
+            message: tooltip ?? 'Filter reports',
+            child: InkWell(
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 1),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        value,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: WebDesign.brandOnSurface(isDark),
+                          fontWeight: FontWeight.w600,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      Icons.person_search_rounded,
+                      size: 14,
+                      color: WebDesign.brandOnSurface(isDark),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: Row(
@@ -926,15 +1325,7 @@ class _AuditLine extends StatelessWidget {
               ),
             ),
           ),
-          Expanded(
-            child: Text(
-              value,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: WebDesign.textPrimary(isDark),
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
+          Expanded(child: content),
         ],
       ),
     );

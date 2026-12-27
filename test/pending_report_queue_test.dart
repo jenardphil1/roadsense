@@ -10,6 +10,38 @@ import 'package:my_flutter_app/upload_error.dart';
 import 'package:my_flutter_app/user_reports_model.dart';
 
 void main() {
+  test(
+    'auto sync can pause between reports without losing a manual retry',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('roadsense-paused-');
+      addTearDown(() => dir.delete(recursive: true));
+      final image = File('${dir.path}/capture.jpg');
+      await image.writeAsBytes([1, 2, 3]);
+      final queue = PendingReportQueue(Directory('${dir.path}/outbox'));
+      final ids = [
+        for (var i = 0; i < 3; i++)
+          await queue.enqueue('owner', image.path, {}),
+      ];
+      final sent = <String>[];
+      Future<void> send(Map<String, dynamic> item) async {
+        sent.add(item['id'] as String);
+      }
+
+      expect(
+        await queue.flush('owner', send, canContinue: () => sent.isEmpty),
+        1,
+      );
+      final remaining = ids.where((id) => !sent.contains(id)).toList();
+      expect(remaining, hasLength(2));
+      expect(await queue.flush('owner', send, canContinue: () => false), 0);
+      expect(await queue.flush('owner', send, targetId: remaining.last), 1);
+      expect(sent.last, remaining.last);
+      expect(await queue.contains(remaining.first), isTrue);
+      expect(await queue.flush('owner', send), 1);
+      expect(sent, unorderedEquals(ids));
+    },
+  );
+
   test('concurrent retries publish a queued report once', () async {
     final dir = await Directory.systemTemp.createTemp('roadsense-concurrent-');
     addTearDown(() => dir.delete(recursive: true));

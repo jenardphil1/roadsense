@@ -1,4 +1,4 @@
-"""Partition Optimized v2 before its output transposes; preserve weights/ops.
+"""Partition DPWH v3 YOLOv8s before its output transposes; preserve weights/ops.
 
 The convolution graph can use the Android GPU delegate, while the small
 transpose/DFL decoding graph runs on CPU. Verify outputs before shipping.

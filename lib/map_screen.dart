@@ -10,15 +10,14 @@ import 'package:flutter/gestures.dart'
         GestureRecognizer;
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, compute, defaultTargetPlatform, kIsWeb;
+    show TargetPlatform, compute, defaultTargetPlatform, kDebugMode, kIsWeb;
 import 'app_settings.dart';
+import 'data_saver.dart';
 import 'app_design.dart';
 import 'dpwh_standards.dart';
 
 import 'package:flutter_map/flutter_map.dart';
-import 'package:maplibre/maplibre.dart' as ml;
 import 'package:latlong2/latlong.dart' hide Path;
-import 'maplibre_style.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
@@ -41,7 +40,10 @@ import 'sta_maria_sample_potholes.dart';
 import 'route_pothole_advisor.dart';
 import 'road_report_cache.dart';
 import 'resilient_tile_provider.dart';
+import 'map_http.dart';
 import 'gps_tracker_smoother.dart';
+import 'gps_accuracy.dart';
+import 'gps_indicator.dart';
 import 'nav_vehicle_3d.dart';
 
 enum FollowMode { none, location, compass }
@@ -308,6 +310,7 @@ class MapScreen extends StatefulWidget {
   final GlobalKey? tourLocationButtonKey;
   final bool isTourActive;
   final bool isMapActive;
+  final DateTime Function()? gpsClock;
   final DateTime? reportsLastUpdatedAt;
   final bool isUsingCachedData;
   final double routeCorridorMeters;
@@ -327,6 +330,7 @@ class MapScreen extends StatefulWidget {
     this.tourLocationButtonKey,
     this.isTourActive = false,
     this.isMapActive = true,
+    this.gpsClock,
     this.reportsLastUpdatedAt,
     this.isUsingCachedData = false,
     this.routeCorridorMeters = RouteCorridorConfig.defaultCorridorMeters,
@@ -338,7 +342,7 @@ class MapScreen extends StatefulWidget {
 
 class MapScreenState extends State<MapScreen>
     with AutomaticKeepAliveClientMixin, TickerProviderStateMixin {
-  static LatLng? _cachedGlobalPosition;
+  static ({LatLng point, DateTime timestamp})? _cachedGlobalPosition;
 
   @override
   bool get wantKeepAlive => true;
@@ -637,297 +641,6 @@ class MapScreenState extends State<MapScreen>
       _startSubPageTour(_MapSubPageTour.driving, force: force);
 
   final MapController _mapController = MapController();
-  ml.MapController? _mlController;
-  ml.StyleController? _mlStyle;
-  bool _mlStyleReady = false;
-  bool? _mlLastIsDark;
-  final ValueNotifier<({double bearing, double pitch})> _mlCameraTelemetry =
-      ValueNotifier<({double bearing, double pitch})>((
-        bearing: 0.0,
-        pitch: 50.0,
-      ));
-
-  bool get _shouldUseVectorMap =>
-      !kIsWeb &&
-      !io.Platform.environment.containsKey('FLUTTER_TEST') &&
-      AppSettings.instance.useVectorMapNotifier.value;
-
-  String _colorHex(Color c) {
-    final argb = c.toARGB32() & 0x00FFFFFF;
-    return '#${argb.toRadixString(16).padLeft(6, '0')}';
-  }
-
-  Future<void> _syncMapLibreLayers(bool isDark) async {
-    final style = _mlStyle;
-    if (style == null || !_mlStyleReady || !mounted) return;
-    try {
-      final showMarkers = AppSettings.instance.showPotholesNotifier.value;
-      final filtered = showMarkers
-          ? _getFilteredActiveMarkers()
-          : const <PotholeMarker>[];
-
-      final hazardItems = filtered.map((p) {
-        final cls = DpwhStandards.classifyByName(p.primaryDefect);
-        final color = p.status == 'pending'
-            ? const Color(0xFFF59E0B)
-            : (p.status == 'rejected'
-                  ? const Color(0xFF94A3B8)
-                  : cls.color);
-        return <String, Object?>{
-          'id': p.id,
-          'lat': p.location.latitude,
-          'lng': p.location.longitude,
-          'color': _colorHex(color),
-          'defect': p.primaryDefect,
-          'status': p.status,
-        };
-      });
-      final hazardsGeoJson = RoadSenseMapLibreStyle.buildHazardsGeoJson(
-        hazardItems,
-      );
-
-      final routes = <List<List<double>>>[
-        for (final r in _alternativeRoutes)
-          <List<double>>[
-            for (final pt in r) <double>[pt.longitude, pt.latitude],
-          ],
-      ];
-      final routesGeoJson = RoadSenseMapLibreStyle.buildRoutesGeoJson(
-        routes,
-        _selectedRouteIndex,
-      );
-
-      final puckPos = _animatedPuckPositionNotifier.value ?? _currentPosition;
-      final puckGeoJson = RoadSenseMapLibreStyle.buildUserPuckGeoJson(
-        puckPos?.latitude,
-        puckPos?.longitude,
-      );
-
-      Future<void> upsertGeoJsonSource(String id, String data) async {
-        final existing = style.sources[id];
-        if (existing is ml.GeoJsonSource) {
-          await style.sources.updateGeoJsonData(id, ml.GeoJsonData.text(data));
-        } else {
-          await style.sources.add(
-            ml.GeoJsonSource.data(id: id, data: ml.GeoJsonData.text(data)),
-          );
-        }
-      }
-
-      if (style.sources['rs-poblacion-src'] == null) {
-        await style.sources.add(
-          ml.GeoJsonSource.data(
-            id: 'rs-poblacion-src',
-            data: ml.GeoJsonData.text(
-              RoadSenseMapLibreStyle.buildPoblacionBoundaryGeoJson(),
-            ),
-          ),
-        );
-      }
-      await upsertGeoJsonSource('rs-routes-src', routesGeoJson);
-      await upsertGeoJsonSource('rs-hazards-src', hazardsGeoJson);
-      await upsertGeoJsonSource('rs-puck-src', puckGeoJson);
-
-      if (style.layers['rs-poblacion-fill'] == null) {
-        await style.layers.add(
-          ml.FillStyleLayer(
-            id: 'rs-poblacion-fill',
-            sourceId: 'rs-poblacion-src',
-            color: const ml.Expression.literal(Color(0x14DC2626)),
-          ),
-        );
-      }
-
-      if (style.layers['rs-poblacion-outline'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-poblacion-outline',
-            sourceId: 'rs-poblacion-src',
-            color: const ml.Expression.literal(Color(0xFFDC2626)),
-            width: const ml.Expression.literal(2.2),
-            dasharray: const ml.Expression.literal([2.5, 2.0]),
-          ),
-        );
-      }
-
-      if (style.layers['rs-routes-alt'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-routes-alt',
-            sourceId: 'rs-routes-src',
-            filter: const ml.Expression.raw(['==', ['get', 'isActive'], 0]),
-            cap: const ml.Expression.literal(ml.LineCap.round),
-            join: const ml.Expression.literal(ml.LineJoin.round),
-            color: ml.Expression.literal(
-              isDark ? const Color(0xFF475569) : const Color(0xFF94A3B8),
-            ),
-            width: const ml.Expression.literal(4.5),
-            opacity: const ml.Expression.literal(0.75),
-          ),
-        );
-      }
-
-      if (style.layers['rs-routes-casing'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-routes-casing',
-            sourceId: 'rs-routes-src',
-            filter: const ml.Expression.raw(['==', ['get', 'isActive'], 1]),
-            cap: const ml.Expression.literal(ml.LineCap.round),
-            join: const ml.Expression.literal(ml.LineJoin.round),
-            color: const ml.Expression.literal(Color(0xFF1E3A8A)),
-            width: const ml.Expression.literal(10.0),
-          ),
-        );
-      }
-
-      if (style.layers['rs-routes-active'] == null) {
-        await style.layers.add(
-          ml.LineStyleLayer(
-            id: 'rs-routes-active',
-            sourceId: 'rs-routes-src',
-            filter: const ml.Expression.raw(['==', ['get', 'isActive'], 1]),
-            cap: const ml.Expression.literal(ml.LineCap.round),
-            join: const ml.Expression.literal(ml.LineJoin.round),
-            color: const ml.Expression.literal(Color(0xFF38BDF8)),
-            width: const ml.Expression.literal(6.0),
-          ),
-        );
-      }
-
-      if (style.layers['rs-hazards-circles'] == null) {
-        await style.layers.add(
-          ml.CircleStyleLayer(
-            id: 'rs-hazards-circles',
-            sourceId: 'rs-hazards-src',
-            radius: const ml.Expression.literal(8.5),
-            color: const ml.Expression.raw(['get', 'color']),
-            strokeColor: const ml.Expression.literal(Colors.white),
-            strokeWidth: const ml.Expression.literal(2.0),
-            onClick: (event) {
-              final id = event.feature.properties['id']?.toString();
-              if (id == null || id.isEmpty) return;
-              final match = _effectivePotholes.where(
-                (p) => p.id.toString() == id,
-              );
-              if (match.isNotEmpty && mounted) {
-                setState(() {
-                  _selectedPothole = match.first;
-                  _searchedPlace = null;
-                });
-              }
-            },
-          ),
-        );
-      }
-
-      if (style.layers['rs-puck-halo'] == null) {
-        await style.layers.add(
-          ml.CircleStyleLayer(
-            id: 'rs-puck-halo',
-            sourceId: 'rs-puck-src',
-            radius: const ml.Expression.literal(16.0),
-            color: const ml.Expression.literal(Color(0x4438BDF8)),
-          ),
-        );
-      }
-
-      if (style.layers['rs-puck-core'] == null) {
-        await style.layers.add(
-          ml.CircleStyleLayer(
-            id: 'rs-puck-core',
-            sourceId: 'rs-puck-src',
-            radius: const ml.Expression.literal(7.5),
-            color: const ml.Expression.literal(Color(0xFF2563EB)),
-            strokeColor: const ml.Expression.literal(Colors.white),
-            strokeWidth: const ml.Expression.literal(2.5),
-          ),
-        );
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _toggle3dPitch() async {
-    final next3d = !AppSettings.instance.map3dTiltEnabledNotifier.value;
-    AppSettings.instance.map3dTiltEnabledNotifier.value = next3d;
-    final double targetPitch = next3d ? 50.0 : 0.0;
-    final ctrl = _mlController;
-    if (ctrl != null) {
-      try {
-        await ctrl.animateCamera(
-          ml.CameraUpdate.position(pitch: targetPitch),
-          animation: const ml.CameraAnimation.ease(
-            duration: Duration(milliseconds: 380),
-          ),
-        );
-      } catch (_) {}
-    }
-    if (mounted) setState(() {});
-  }
-
-  Widget _buildMobileMapLibreMap(bool isDark) {
-    final center = _currentPosition ?? _bulacanCenter;
-    final initPitch = AppSettings.instance.map3dTiltEnabledNotifier.value
-        ? 50.0
-        : 0.0;
-    if (_mlLastIsDark != null && _mlLastIsDark != isDark) {
-      _mlStyleReady = false;
-    }
-    _mlLastIsDark = isDark;
-    if (_mlStyleReady) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          unawaited(_syncMapLibreLayers(isDark));
-        }
-      });
-    }
-    return ml.MapLibreMap(
-      options: ml.MapOptions(
-        style: ml.MapStyle.json(
-          RoadSenseMapLibreStyle.buildStyleJson(isDark: isDark),
-        ),
-        initCamera: ml.CameraUpdate.position(
-          center: ml.Geographic(lon: center.longitude, lat: center.latitude),
-          zoom: 15.0,
-          pitch: initPitch,
-        ),
-        minZoom: 3.0,
-        maxZoom: 20.0,
-        maxPitch: 60.0,
-      ),
-      onMapCreated: (ctrl) {
-        _mlController = ctrl;
-      },
-      onStyleLoaded: (style) {
-        _mlStyle = style;
-        _mlStyleReady = true;
-        unawaited(_syncMapLibreLayers(isDark));
-      },
-      onCameraMove: (event) {
-        _mlCameraTelemetry.value = (
-          bearing: event.camera.bearing,
-          pitch: event.camera.pitch,
-        );
-        _currentMapRotation = event.camera.bearing;
-        _mapRotationNotifier.value = event.camera.bearing;
-      },
-      onClick: (event) {
-        if (_isNavigating) return;
-        final point = LatLng(event.point.lat, event.point.lon);
-        if (_isPlacingMarker) {
-          setState(() => _pendingMarkerLocation = point);
-          _animatedMapMove(point, _mlController?.camera?.zoom ?? 16.0);
-        } else if (_isEditingDevLocation) {
-          setState(() => _pendingDevLocation = point);
-        } else if (_selectedPothole != null || _searchedPlace != null) {
-          setState(() {
-            _selectedPothole = null;
-            _searchedPlace = null;
-          });
-        }
-      },
-    );
-  }
   double _lastMarkerZoom = 15;
   final GlobalKey _mapViewportKey = GlobalKey();
   LatLng? _currentPosition;
@@ -954,7 +667,9 @@ class MapScreenState extends State<MapScreen>
   void _onTileFallbackStateChanged() {
     if (!mounted) return;
     final bool showFallbackChip = _tileProvider.fallbackTileCount >= 4;
-    if (!_isOffline && _tileProvider.hasFallbackTiles) {
+    if (!_isOffline &&
+        !DataSaver.instance.value &&
+        _tileProvider.hasFallbackTiles) {
       final now = DateTime.now();
       final bool cooldownElapsed =
           _lastAutoTileRetryAt == null ||
@@ -989,6 +704,7 @@ class MapScreenState extends State<MapScreen>
       setState(() => _hasPartialTileFallback = false);
     }
   }
+
   List<PotholeMarker>? _cachedEffectivePotholes;
   List<PotholeMarker>? _cachedDetectedPotholesRef;
   int _cachedDetectedPotholesLen = -1;
@@ -1006,7 +722,10 @@ class MapScreenState extends State<MapScreen>
   }
 
   late final AnimationController _puckPulseController;
-  final GpsTrackerSmoother _gpsSmoother = GpsTrackerSmoother();
+  final _liveGps = GpsTrackerSmoother();
+  final _simulatedGps = GpsTrackerSmoother();
+  GpsTrackerSmoother get _gpsSmoother =>
+      _useMockLocation ? _simulatedGps : _liveGps;
   Ticker? _puckTicker;
   Duration _lastPuckTickElapsed = Duration.zero;
   AnimationController? _mapMoveController;
@@ -1060,8 +779,7 @@ class MapScreenState extends State<MapScreen>
     if (_followMode == FollowMode.compass &&
         !_isDraggingEndpoint &&
         _lastHeadingNotifier.value != null) {
-      final double targetRot =
-          (360.0 - _lastHeadingNotifier.value!) % 360.0;
+      final double targetRot = (360.0 - _lastHeadingNotifier.value!) % 360.0;
       if (GpsTrackerSmoother.shortestAngleDeltaDeg(
             _currentMapRotation,
             targetRot,
@@ -1124,7 +842,9 @@ class MapScreenState extends State<MapScreen>
 
   void _snapPuckImmediately(LatLng targetPos, {double? headingDeg}) {
     _stopPuckTicker();
-    _gpsSmoother.reset(position: targetPos, headingDeg: headingDeg);
+    if (_useMockLocation) {
+      _simulatedGps.reset(position: targetPos, headingDeg: headingDeg);
+    }
     _animatedPuckPositionNotifier.value = targetPos;
     if (headingDeg != null && headingDeg.isFinite) {
       _lastHeadingNotifier.value = GpsTrackerSmoother.normalizeAngleDeg(
@@ -1140,22 +860,13 @@ class MapScreenState extends State<MapScreen>
     }
   }
 
-  /// Smoothly interpolates the user location marker between GPS fixes (60 FPS
-  /// continuous velocity-aware motion without start-stop lunging).
-  void _animatePuckTo(
-    LatLng targetPos, {
-    DateTime? timestamp,
-    double speedMps = 0.0,
-    double? headingDeg,
-    bool isMock = false,
-  }) {
-    final result = _gpsSmoother.ingestFix(
+  void _animateSimulatedPuck(LatLng targetPos, double speedMps) {
+    final result = _simulatedGps.ingestFix(
       GpsFixSample(
         position: targetPos,
-        timestamp: timestamp ?? DateTime.now(),
+        timestamp: DateTime.now(),
         speedMps: speedMps,
-        headingDeg: headingDeg,
-        isMock: isMock,
+        isMock: true,
       ),
     );
     if (!result.accepted || result.filteredPosition == null) return;
@@ -1175,23 +886,6 @@ class MapScreenState extends State<MapScreen>
 
   /// Smoothly glides the GIS map camera to a target location and zoom level
   void _animatedMapMove(LatLng destLocation, double destZoom) {
-    final mlCtrl = _mlController;
-    if (_shouldUseVectorMap && mlCtrl != null) {
-      unawaited(
-        mlCtrl.animateCamera(
-          ml.CameraUpdate.position(
-            center: ml.Geographic(
-              lon: destLocation.longitude,
-              lat: destLocation.latitude,
-            ),
-            zoom: destZoom,
-          ),
-          animation: const ml.CameraAnimation.ease(
-            duration: Duration(milliseconds: 550),
-          ),
-        ),
-      );
-    }
     try {
       final startLat = _mapController.camera.center.latitude;
       final startLng = _mapController.camera.center.longitude;
@@ -1541,7 +1235,7 @@ class MapScreenState extends State<MapScreen>
   final FocusNode _originFocusNode = FocusNode();
   final FocusNode _destinationFocusNode = FocusNode();
   bool _isRouteSheetExpanded = false;
-  bool _isRouteDockMinimized = false;
+  bool _isRouteDockMinimized = true;
   List<Map<String, dynamic>> _searchHistory = [];
   LatLng? _customOrigin;
   bool _isRoutePlanningMode = false;
@@ -1614,8 +1308,9 @@ class MapScreenState extends State<MapScreen>
     });
   }
 
-  List<dynamic> _suggestions = [];
-  bool _isLoadingSuggestions = false;
+  List<Map<String, dynamic>> _suggestions = [];
+  Completer<void>? _suggestionCancel;
+  bool get _isLoadingSuggestions => _suggestionCancel != null;
   Timer? _debounceTimer;
   Map<String, dynamic>? _searchedPlace;
 
@@ -1662,10 +1357,10 @@ class MapScreenState extends State<MapScreen>
   late final FlutterTts _tts = FlutterTts();
   static const String _locationPrimerPrefKey = 'gps_primer_shown';
   String _nearestPotholeInfo = '';
-  String? _nextPotholeEta;
+  String _upcomingCombinedDefectLabel = '';
   bool _inProximityWarning = false;
   final Set<String> _alertedAt50m = {};
-  final Set<String> _alertedAtPreWarning = {};
+  Set<String> _proximityVoiceKeys = {};
   bool _isInitialStartup = true;
   // Warning changes must not rebuild the map's tiles, routes and markers.
   final _warningBanner =
@@ -1693,7 +1388,9 @@ class MapScreenState extends State<MapScreen>
       RouteCorridorConfig.defaultCorridorMeters;
   double get _proximityCircleRadiusMeters =>
       AppSettings.instance.mobileProximityDistanceMeters;
+  static const double _proximityVoiceExitBufferMeters = 10.0;
   static const double _offRouteRerouteThresholdMeters = 55.0;
+  static const double _pointAStartRadiusMeters = 30.0;
   static const Duration _autoRerouteCooldown = Duration(seconds: 12);
 
   bool _isReportExcluded(PotholeMarker p) {
@@ -1863,6 +1560,7 @@ class MapScreenState extends State<MapScreen>
   @override
   void initState() {
     super.initState();
+    DataSaver.instance.addListener(_applyDataSaver);
     DeveloperMarkers.instance.addListener(_onDeveloperMarkersChanged);
     AppSettings.instance.devMockModeNotifier.addListener(
       _onDeveloperMarkersChanged,
@@ -1876,10 +1574,15 @@ class MapScreenState extends State<MapScreen>
     if (widget.isMapActive) {
       _puckPulseController.repeat();
     }
-    if (_cachedGlobalPosition != null) {
-      _currentPosition = _cachedGlobalPosition;
-      _gpsSmoother.reset(position: _cachedGlobalPosition);
-      _animatedPuckPositionNotifier.value = _cachedGlobalPosition;
+    final cached = _cachedGlobalPosition;
+    if (cached != null &&
+        recentGpsTime(
+          cached.timestamp,
+          widget.gpsClock?.call() ?? DateTime.now(),
+        )) {
+      _currentPosition = cached.point;
+      _gpsSmoother.reset(position: cached.point);
+      _animatedPuckPositionNotifier.value = cached.point;
       _isLoadingLocation = false;
     }
     _determinePosition(requestPermission: false);
@@ -1920,9 +1623,7 @@ class MapScreenState extends State<MapScreen>
       }
       if (!offline) {
         unawaited(
-          _tileProvider.prewarmArea(
-            center: _currentPosition ?? _bulacanCenter,
-          ),
+          _tileProvider.prewarmArea(center: _currentPosition ?? _bulacanCenter),
         );
       }
     });
@@ -2068,8 +1769,14 @@ class MapScreenState extends State<MapScreen>
     }
   }
 
+  void _applyDataSaver() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    DataSaver.instance.removeListener(_applyDataSaver);
+    _gpsAccuracy.dispose();
     DeveloperMarkers.instance.removeListener(_onDeveloperMarkersChanged);
     AppSettings.instance.devMockModeNotifier.removeListener(
       _onDeveloperMarkersChanged,
@@ -2107,7 +1814,7 @@ class MapScreenState extends State<MapScreen>
     _simulationTimer?.cancel();
     _searchController.dispose();
     _originController.dispose();
-    _debounceTimer?.cancel();
+    _clearSuggestions();
     _liveRerouteTimer?.cancel();
     _connectivitySubscription?.cancel();
     _viewportRebuildTimer?.cancel();
@@ -2561,7 +2268,10 @@ class MapScreenState extends State<MapScreen>
   }
 
   List<Widget> _buildStepTurnArrowOverlay(List<LatLng> route, LatLng stepLoc) {
-    final List<LatLng> arrowPts = _extractTurnArrowAroundLocation(route, stepLoc);
+    final List<LatLng> arrowPts = _extractTurnArrowAroundLocation(
+      route,
+      stepLoc,
+    );
     if (arrowPts.length < 2) return const [];
     final double bearingDeg = _bearingBetweenDeg(
       arrowPts[arrowPts.length - 2],
@@ -2784,9 +2494,7 @@ class MapScreenState extends State<MapScreen>
 
   List<LatLng>? _activeRouteForPuckSnap() {
     if (_destination == null || _alternativeRoutes.isEmpty) return null;
-    final bool isUsingCustomOrigin =
-        _customOrigin != null && _originController.text != 'Your location';
-    if (isUsingCustomOrigin && !_isSimulatingRoute) return null;
+    if (_previewingFromPointA) return null;
     final int activeIndex = _selectedRouteIndex < _alternativeRoutes.length
         ? _selectedRouteIndex
         : 0;
@@ -2794,78 +2502,94 @@ class MapScreenState extends State<MapScreen>
     return route.length >= 2 ? route : null;
   }
 
+  bool get _hasCustomPointA =>
+      _customOrigin != null && _originController.text != 'Your location';
+
+  bool get _previewingFromPointA =>
+      _hasCustomPointA && !_isNavigating && !_isSimulatingRoute;
+
+  late final _gpsAccuracy = GpsAccuracyMonitor(now: widget.gpsClock);
+
+  void _onGpsPosition(Position position) {
+    if (!mounted || !_gpsAccuracy.isNew(position.timestamp)) return;
+    final result = _liveGps.ingestFix(
+      GpsFixSample.fromPosition(position),
+      activeRoute: _isNavigating && !_useMockLocation
+          ? _activeRouteForPuckSnap()
+          : null,
+      isNavigating: _isNavigating && !_useMockLocation,
+    );
+    _gpsAccuracy.record(
+      position.timestamp,
+      position.accuracy,
+      accepted: result.accepted,
+    );
+    final newPos = result.filteredPosition;
+    if (!result.accepted || newPos == null) return;
+    _lastRealGpsPosition = newPos;
+    _cachedGlobalPosition = (point: newPos, timestamp: position.timestamp);
+    if (_useMockLocation) return;
+
+    _lastGpsAccuracyMeters = position.accuracy;
+    _lastGpsSpeedMps = result.speedMps;
+    _lastGpsTimestamp = position.timestamp;
+    final changed = _currentPosition != newPos;
+    _currentPosition = newPos;
+    final now = DateTime.now();
+    final shouldCheckProximity =
+        _lastProximityCheckPos == null ||
+        _lastProximityCheckAt == null ||
+        now.difference(_lastProximityCheckAt!).inMilliseconds >= 1200 ||
+        GpsTrackerSmoother.distanceMeters(_lastProximityCheckPos!, newPos) >=
+            1.8;
+    if (shouldCheckProximity) {
+      _lastProximityCheckPos = newPos;
+      _lastProximityCheckAt = now;
+      _checkPotholeProximity(newPos);
+    }
+    if (changed) unawaited(_autoAdjustRouteToCurrentPath(newPos));
+
+    if (result.shouldSnapImmediately) {
+      _animatedPuckPositionNotifier.value = newPos;
+      if (result.fusedHeadingDeg != null) {
+        _lastHeadingNotifier.value = result.fusedHeadingDeg;
+      }
+      if (_followMode != FollowMode.none && !_isDraggingEndpoint) {
+        final cameraCenter = _getVisibleMapOffsetCameraCenter(
+          newPos,
+          _mapController.camera.zoom,
+        );
+        _mapController.move(cameraCenter, _mapController.camera.zoom);
+      }
+    } else if (changed ||
+        result.speedMps > 0 ||
+        result.fusedHeadingDeg != null) {
+      _ensurePuckTickerRunning();
+    }
+  }
+
   void _startFollowing() {
     _positionSubscription?.cancel();
     _compassSubscription?.cancel();
+    _positionSubscription = null;
+    _compassSubscription = null;
+    if (!mounted ||
+        (!widget.isMapActive && !_isNavigating) ||
+        _isLocationDisabled ||
+        _isPermissionDenied) {
+      return;
+    }
 
     _positionSubscription =
         Geolocator.getPositionStream(
           locationSettings: _buildTrackingLocationSettings(),
         ).listen(
-          (Position position) {
-            if (!mounted || (!widget.isMapActive && !_isNavigating)) return;
-            final gpsPos = LatLng(position.latitude, position.longitude);
-            _lastRealGpsPosition = gpsPos;
-            _lastGpsAccuracyMeters = position.accuracy;
-            _lastGpsSpeedMps = position.speed;
-            _lastGpsTimestamp = position.timestamp;
-
-            if (_useMockLocation) {
-              return;
-            }
-
-            final result = _gpsSmoother.ingestFix(
-              GpsFixSample(
-                position: gpsPos,
-                timestamp: position.timestamp,
-                accuracyMeters: position.accuracy,
-                speedMps: position.speed,
-                headingDeg: position.heading >= 0 ? position.heading : null,
-              ),
-              activeRoute: _activeRouteForPuckSnap(),
-              isNavigating: _isNavigating,
-            );
-            if (!result.accepted || result.filteredPosition == null) {
-              return;
-            }
-
-            final newPos = result.filteredPosition!;
-            _currentPosition = newPos;
-            final now = DateTime.now();
-            final shouldCheckProximity =
-                _lastProximityCheckPos == null ||
-                _lastProximityCheckAt == null ||
-                now.difference(_lastProximityCheckAt!).inMilliseconds >= 1200 ||
-                GpsTrackerSmoother.distanceMeters(
-                      _lastProximityCheckPos!,
-                      newPos,
-                    ) >=
-                    1.8;
-            if (shouldCheckProximity) {
-              _lastProximityCheckPos = newPos;
-              _lastProximityCheckAt = now;
-              _checkPotholeProximity(newPos);
-            }
-            unawaited(_autoAdjustRouteToCurrentPath(newPos));
-
-            if (result.shouldSnapImmediately) {
-              _animatedPuckPositionNotifier.value = newPos;
-              if (result.fusedHeadingDeg != null) {
-                _lastHeadingNotifier.value = result.fusedHeadingDeg;
-              }
-              if (_followMode != FollowMode.none && !_isDraggingEndpoint) {
-                final cameraCenter = _getVisibleMapOffsetCameraCenter(
-                  newPos,
-                  _mapController.camera.zoom,
-                );
-                _mapController.move(cameraCenter, _mapController.camera.zoom);
-              }
-            } else {
-              _ensurePuckTickerRunning();
-            }
+          (position) {
+            if (widget.isMapActive || _isNavigating) _onGpsPosition(position);
           },
           onError: (_) {
             if (!mounted) return;
+            _gpsAccuracy.unavailable();
             if (_navigationTracker != null && _isNavigating) {
               setState(() {
                 _navHazardState = _navigationTracker!.update(
@@ -2886,34 +2610,57 @@ class MapScreenState extends State<MapScreen>
 
         // Fused heading: compass drives orientation when stationary/slow,
         // while steady GPS course / route bearing takes priority during nav.
-        _gpsSmoother.ingestCompassHeading(
+        final changed = _gpsSmoother.ingestCompassHeading(
           event.heading!,
           now: DateTime.now(),
           isNavigating: _isNavigating,
         );
-        if (!_isNavigating || _lastHeadingNotifier.value == null) {
+        if (changed && (!_isNavigating || _lastHeadingNotifier.value == null)) {
           _ensurePuckTickerRunning();
         }
       });
     }
   }
 
-  void _checkPotholeProximity(LatLng userPos) {
-    if (!widget.isMapActive) return;
+  List<String> _collectNearbyDefectNames(
+    LatLng anchor,
+    Iterable<RouteHazardInput> pool, {
+    double radiusMeters = 25.0,
+  }) {
+    final names = <String>[];
+    for (final h in pool) {
+      final d = Geolocator.distanceBetween(
+        anchor.latitude,
+        anchor.longitude,
+        h.location.latitude,
+        h.location.longitude,
+      );
+      if (d <= radiusMeters) {
+        names.add(h.alertDefectName);
+        names.addAll(h.nonPotholeDefectLabels);
+      }
+    }
+    return names;
+  }
+
+  String _proximityVoiceKey(RouteHazardInput hazard) =>
+      hazard.explicitCanonicalKey ??
+      _potholeKey(hazard.rawLocation ?? hazard.location);
+
+  bool _checkPotholeProximity(LatLng userPos) {
+    if (!widget.isMapActive) return false;
     List<LatLng> routeForChecks = _routePoints;
     List<LatLng> warningCandidates;
 
-    final bool isUsingCustomOrigin =
-        _customOrigin != null && _originController.text != 'Your location';
     List<LatLng>? activeFullRoute;
     NavigationHazardState? navState;
-    List<RouteHazardInput> roamingEligiblePotholes = const [];
+    late final Iterable<RouteHazardInput> warningHazards;
     if (_destination != null && _alternativeRoutes.isNotEmpty) {
       final int activeIndex = _selectedRouteIndex < _alternativeRoutes.length
           ? _selectedRouteIndex
           : 0;
       activeFullRoute = _alternativeRoutes[activeIndex];
-      routeForChecks = (isUsingCustomOrigin && !_isSimulatingRoute)
+      routeForChecks = _previewingFromPointA
           ? activeFullRoute
           : _remainingRouteFromUser(activeFullRoute, userPos);
 
@@ -2939,8 +2686,11 @@ class MapScreenState extends State<MapScreen>
                   .toList(growable: false)
             : const [],
       );
-      _navigationTracker ??= NavigationHazardTracker(_activeRouteIndex!);
-      final LatLng trackingPos = (isUsingCustomOrigin && !_isSimulatingRoute)
+      _navigationTracker ??= NavigationHazardTracker(
+        _activeRouteIndex!,
+        includeAllDefects: true,
+      );
+      final LatLng trackingPos = _previewingFromPointA
           ? activeFullRoute.first
           : userPos;
       navState = _navigationTracker!.update(
@@ -2951,38 +2701,51 @@ class MapScreenState extends State<MapScreen>
         speedMps: _lastGpsSpeedMps,
         offRouteThresholdMeters: _corridorConfig.offRouteThresholdMeters,
       );
+      warningHazards = _activeRouteIndex!.defectEncounters.map((e) => e.hazard);
       warningCandidates = _activeRouteIndex!.summary.potholeEncounters
           .map((e) => e.hazard.location)
           .toList(growable: false);
     } else {
       final List<RouteHazardInput> activeHazardInputs = _buildHazardInputs();
-      roamingEligiblePotholes = activeHazardInputs
-          .where(
-            (h) => h.isEligibleForPublicRouteCount && h.containsPotholeClass,
-          )
-          .toList(growable: false);
+      warningHazards = activeHazardInputs.where(
+        (h) => h.isEligibleForPublicRouteCount && h.supportsProximityAlert,
+      );
       navState = null;
-      warningCandidates = roamingEligiblePotholes
+      warningCandidates = warningHazards
+          .where((hazard) => hazard.containsPotholeClass)
           .map((h) => h.location)
           .toList(growable: false);
     }
 
     double absoluteMin = double.infinity;
     String? closestPotholeKey;
-    LatLng? closestPotholeLoc;
+    RouteHazardInput? closestHazard;
+    final List<RouteHazardInput> inProximityHazards = [];
+    final Set<String> retainedProximityVoiceKeys = {};
+    final double proximityRadius = _proximityCircleRadiusMeters;
 
-    for (final pothole in warningCandidates) {
+    for (final hazard in warningHazards) {
+      final location = hazard.location;
       final dist = Geolocator.distanceBetween(
         userPos.latitude,
         userPos.longitude,
-        pothole.latitude,
-        pothole.longitude,
+        location.latitude,
+        location.longitude,
       );
+      if (dist <= proximityRadius) {
+        inProximityHazards.add(hazard);
+      }
+      if (dist <= proximityRadius + _proximityVoiceExitBufferMeters) {
+        final key = _proximityVoiceKey(hazard);
+        if (_proximityVoiceKeys.contains(key)) {
+          retainedProximityVoiceKeys.add(key);
+        }
+      }
       if (dist < absoluteMin) {
         absoluteMin = dist;
-        closestPotholeLoc = pothole;
+        closestHazard = hazard;
         closestPotholeKey =
-            '${pothole.latitude.toStringAsFixed(5)},${pothole.longitude.toStringAsFixed(5)}';
+            '${location.latitude.toStringAsFixed(5)},${location.longitude.toStringAsFixed(5)}';
       }
     }
 
@@ -2990,7 +2753,7 @@ class MapScreenState extends State<MapScreen>
       absoluteMin = 9999.0;
     }
 
-    final bool inProximity = absoluteMin <= _proximityCircleRadiusMeters;
+    final bool inProximity = inProximityHazards.isNotEmpty;
 
     final List<LatLng> pendingPotholes = warningCandidates.where((p) {
       final d = Geolocator.distanceBetween(
@@ -3010,7 +2773,7 @@ class MapScreenState extends State<MapScreen>
       final nextEnc = navState.nextEncounter!;
       upcoming = UpcomingHazardCountdown(
         distanceMeters: navState.distanceToNextMeters!,
-        defectName: nextEnc.hazard.defectName,
+        defectName: nextEnc.hazard.alertDefectName,
         dpwhCode: nextEnc.hazard.dpwhCode,
         barangay: nextEnc.hazard.barangay,
         potholeCount: nextEnc.hazard.resolvedPotholeDetectionCount,
@@ -3023,9 +2786,10 @@ class MapScreenState extends State<MapScreen>
     } else if (navState == null) {
       upcoming = RoutePotholeAdvisor.findUpcomingHazard(
         userPos: userPos,
-        hazards: roamingEligiblePotholes,
+        hazards: warningHazards.toList(growable: false),
+        includeAllDefects: true,
         activeRoute: activeFullRoute,
-        forceFromRouteStart: isUsingCustomOrigin && !_isSimulatingRoute,
+        forceFromRouteStart: _previewingFromPointA,
         routeToleranceMeters: _corridorConfig.corridorMeters,
         roamingRadiusMeters: 600.0,
         offRouteUserThresholdMeters: _corridorConfig.offRouteThresholdMeters,
@@ -3034,24 +2798,15 @@ class MapScreenState extends State<MapScreen>
       upcoming = null;
     }
 
-    if (upcoming == null && inProximity && closestPotholeLoc != null) {
-      RouteHazardInput? matchedHazard;
-      for (final h in roamingEligiblePotholes) {
-        if ((h.location.latitude - closestPotholeLoc.latitude).abs() < 1e-6 &&
-            (h.location.longitude - closestPotholeLoc.longitude).abs() <
-                1e-6) {
-          matchedHazard = h;
-          break;
-        }
-      }
+    if (upcoming == null && inProximity && closestHazard != null) {
       upcoming = UpcomingHazardCountdown(
         distanceMeters: absoluteMin,
-        defectName: matchedHazard?.defectName ?? 'Pothole',
-        dpwhCode: matchedHazard?.dpwhCode ?? 'POTH',
-        barangay: matchedHazard?.barangay ?? '',
-        potholeCount: matchedHazard?.resolvedPotholeDetectionCount ?? 1,
+        defectName: closestHazard.alertDefectName,
+        dpwhCode: closestHazard.dpwhCode,
+        barangay: closestHazard.barangay,
+        potholeCount: closestHazard.potholeCount,
         isOnActiveRoute: activeFullRoute != null,
-        location: closestPotholeLoc,
+        location: closestHazard.location,
         encounterId: 'prox_${closestPotholeKey ?? ''}',
         remainingOnRoute: 1,
         totalOnRoute: 1,
@@ -3059,44 +2814,20 @@ class MapScreenState extends State<MapScreen>
     }
 
     String nearestInfo = 'Clear ahead';
-    String? nextPotholeEta;
-    double nearestDistMeters = upcoming?.distanceMeters ?? double.infinity;
+    String upcomingCombinedLabel = '';
 
     if (upcoming != null) {
       nearestInfo = RoutePotholeAdvisor.formatDistanceAhead(
         upcoming.distanceMeters,
       );
-      if (_destination != null && routeForChecks.length >= 2) {
-        final int activeIndex = _selectedRouteIndex < _routeDurations.length
-            ? _selectedRouteIndex
-            : 0;
-        final double totalDur =
-            (_routeDurations.isNotEmpty && activeIndex < _routeDurations.length)
-            ? _routeDurations[activeIndex]
-            : 0.0;
-        final double totalDist =
-            (_routeDistances.isNotEmpty && activeIndex < _routeDistances.length)
-            ? _routeDistances[activeIndex]
-            : _calculatePolylineDistanceMeters(
-                activeFullRoute ?? routeForChecks,
-              );
-
-        double etaSeconds = (totalDist > 0 && totalDur > 0)
-            ? (nearestDistMeters / totalDist) * totalDur
-            : nearestDistMeters / 9.72;
-
-        if (etaSeconds < 60) {
-          nextPotholeEta = '${etaSeconds.clamp(1, 59).round()}s';
-        } else if (etaSeconds < 3600) {
-          final mins = (etaSeconds / 60).floor();
-          final secs = (etaSeconds % 60).round();
-          nextPotholeEta = secs > 0 ? '${mins}m ${secs}s' : '$mins min';
-        } else {
-          final hrs = (etaSeconds / 3600).floor();
-          final mins = ((etaSeconds % 3600) / 60).round();
-          nextPotholeEta = '${hrs}h ${mins}m';
-        }
-      }
+      final nearbyNames = _collectNearbyDefectNames(
+        upcoming.location,
+        warningHazards,
+        radiusMeters: 25.0,
+      );
+      upcomingCombinedLabel = nearbyNames.isNotEmpty
+          ? RoutePotholeAdvisor.formatCombinedDefectNames(nearbyNames)
+          : upcoming.defectName;
     }
 
     final nextRoutePoints = (_destination != null && !_isDraggingEndpoint)
@@ -3109,8 +2840,9 @@ class MapScreenState extends State<MapScreen>
     final bool hudChanged =
         _inProximityWarning != inProximity ||
         _nearestPotholeInfo != nearestInfo ||
-        _nextPotholeEta != nextPotholeEta ||
+        _upcomingCombinedDefectLabel != upcomingCombinedLabel ||
         _upcomingHazard?.encounterId != upcoming?.encounterId ||
+        _upcomingHazard?.defectName != upcoming?.defectName ||
         _upcomingHazard?.distanceMeters.round() !=
             upcoming?.distanceMeters.round() ||
         _navHazardState?.status != navState?.status ||
@@ -3128,7 +2860,7 @@ class MapScreenState extends State<MapScreen>
         _navHazardState = navState;
         _upcomingHazard = upcoming;
         _nearestPotholeInfo = nearestInfo;
-        _nextPotholeEta = nextPotholeEta;
+        _upcomingCombinedDefectLabel = upcomingCombinedLabel;
         if (_destination != null && !_isDraggingEndpoint) {
           _routePoints = nextRoutePoints;
           _potholesOnRoute = nextPotholesOnRoute;
@@ -3137,6 +2869,7 @@ class MapScreenState extends State<MapScreen>
     } else {
       _navHazardState = navState;
       _upcomingHazard = upcoming;
+      _upcomingCombinedDefectLabel = upcomingCombinedLabel;
       if (_destination != null && !_isDraggingEndpoint) {
         _routePoints = nextRoutePoints;
         _potholesOnRoute = nextPotholesOnRoute;
@@ -3149,6 +2882,14 @@ class MapScreenState extends State<MapScreen>
         !kIsWeb &&
         AppSettings.instance.mobileVoiceAlertsEnabled;
 
+    // One spoken warning for an overlapping group, even if the closest pin
+    // changes. Retain keys slightly beyond the circle to absorb GPS jitter.
+    final bool announceProximity =
+        allowAlerts && inProximity && retainedProximityVoiceKeys.isEmpty;
+    _proximityVoiceKeys = retainedProximityVoiceKeys
+      ..addAll(inProximityHazards.map(_proximityVoiceKey));
+    bool spokeHazard = false;
+
     // One-shot speed & accuracy adaptive voice alert along active route
     if (navState != null &&
         navState.alertTriggerToSpeak != null &&
@@ -3157,15 +2898,31 @@ class MapScreenState extends State<MapScreen>
       final enc = navState.alertTriggerToSpeak!;
       if (!_spokenEncounterIds.contains(enc.encounterId)) {
         _spokenEncounterIds.add(enc.encounterId);
-        if (allowAlerts) {
+        if (allowAlerts &&
+            !announceProximity &&
+            !_proximityVoiceKeys.contains(_proximityVoiceKey(enc.hazard))) {
           HapticFeedback.lightImpact();
+          final nearbyAheadNames = _collectNearbyDefectNames(
+            enc.hazard.location,
+            warningHazards,
+            radiusMeters: 25.0,
+          );
+          final aheadNames = nearbyAheadNames.isNotEmpty
+              ? nearbyAheadNames
+              : [enc.hazard.alertDefectName];
           final spoken = RoutePotholeAdvisor.formatVoiceAlertAnnouncement(
             navState.alertTriggerDistanceMeters!,
+            defectName: enc.hazard.alertDefectName,
+            defectNames: aheadNames,
           );
           _tts.speak(spoken);
+          spokeHazard = true;
           PotholeNotifier.instance.showPotholeAlert(
             RoutePotholeAdvisor.formatDistanceAhead(
               navState.alertTriggerDistanceMeters!,
+            ),
+            defectName: RoutePotholeAdvisor.formatCombinedDefectNames(
+              aheadNames,
             ),
           );
         }
@@ -3173,30 +2930,33 @@ class MapScreenState extends State<MapScreen>
     }
 
     if (inProximity && closestPotholeKey != null) {
-      if (!_alertedAt50m.contains(closestPotholeKey)) {
-        _alertedAt50m.add(closestPotholeKey);
-
-        if (_showMarkers) {
-          HapticFeedback.lightImpact();
-          _triggerWarningBannerCountdown();
-          if (allowAlerts &&
-              (navState == null || navState.alertTriggerToSpeak == null)) {
-            final int meters = absoluteMin.round().clamp(1, 999);
-            _tts.speak('Caution, pothole in proximity, $meters meters away.');
-            PotholeNotifier.instance.showPotholeAlert(
-              'Pothole in proximity (${meters}m)',
-            );
-          }
-        }
+      if (_alertedAt50m.add(closestPotholeKey) && _showMarkers) {
+        HapticFeedback.lightImpact();
+        _triggerWarningBannerCountdown();
       }
     } else if (absoluteMin > 60) {
       _alertedAt50m.clear();
-      _alertedAtPreWarning.clear();
       _warningBannerTimer?.cancel();
       _warningBanner.value = (highlighted: false, dismissedEncounterId: null);
     }
 
+    if (announceProximity) {
+      final proxNames = <String>[
+        for (final h in inProximityHazards) ...[
+          h.alertDefectName,
+          ...h.nonPotholeDefectLabels,
+        ],
+      ];
+      _tts.speak(RoutePotholeAdvisor.formatProximityVoiceAnnouncement(proxNames));
+      spokeHazard = true;
+      PotholeNotifier.instance.showPotholeAlert(
+        'In your proximity',
+        defectName: RoutePotholeAdvisor.formatCombinedDefectNames(proxNames),
+      );
+    }
+
     _isInitialStartup = false;
+    return spokeHazard;
   }
 
   void _triggerWarningBannerCountdown() {
@@ -3567,26 +3327,31 @@ class MapScreenState extends State<MapScreen>
     );
   }
 
-  void _onSearchChanged(String query) {
-    if (_debounceTimer?.isActive ?? false) _debounceTimer?.cancel();
+  void _clearSuggestions() {
+    _debounceTimer?.cancel();
+    _suggestionCancel?.complete();
+    _suggestionCancel = null;
+    _suggestions = [];
+  }
+
+  void _editEndpoint({required bool origin}) {
+    if (origin == _isEditingOrigin) return;
+    setState(() {
+      _clearSuggestions();
+      _isEditingOrigin = origin;
+    });
+  }
+
+  void _onSearchChanged(String query, {bool origin = false}) {
     final trimmed = query.trim();
-    if (trimmed.isEmpty) {
-      setState(() {
-        _suggestions = [];
-        _isLoadingSuggestions = false;
+    setState(() {
+      _isEditingOrigin = origin;
+      _clearSuggestions();
+      if (trimmed.length < 2) return;
+      final cancel = _suggestionCancel = Completer<void>();
+      _debounceTimer = Timer(const Duration(milliseconds: 250), () {
+        _fetchSuggestions(trimmed, cancel);
       });
-      return;
-    }
-    setState(() => _isLoadingSuggestions = true);
-    _debounceTimer = Timer(const Duration(milliseconds: 250), () {
-      if (trimmed.isNotEmpty) {
-        _fetchSuggestions(trimmed);
-      } else {
-        setState(() {
-          _suggestions = [];
-          _isLoadingSuggestions = false;
-        });
-      }
     });
   }
 
@@ -3965,7 +3730,10 @@ class MapScreenState extends State<MapScreen>
       _routeComparison = comparison;
       _activeRouteIndex = activeBuilt;
       if (_navigationTracker == null) {
-        _navigationTracker = NavigationHazardTracker(activeBuilt);
+        _navigationTracker = NavigationHazardTracker(
+          activeBuilt,
+          includeAllDefects: true,
+        );
       } else {
         _navigationTracker!.replaceRouteIndex(
           activeBuilt,
@@ -4087,11 +3855,7 @@ class MapScreenState extends State<MapScreen>
         _stopRouteSimulation();
         return;
       }
-      _animatePuckTo(
-        nextPos,
-        speedMps: speedMps,
-        isMock: true,
-      );
+      _animateSimulatedPuck(nextPos, speedMps);
       _checkPotholeProximity(nextPos);
     });
   }
@@ -4454,10 +4218,7 @@ class MapScreenState extends State<MapScreen>
       growable: false,
     );
 
-    final int totalVertices = routes.fold<int>(
-      0,
-      (sum, r) => sum + r.length,
-    );
+    final int totalVertices = routes.fold<int>(0, (sum, r) => sum + r.length);
     final RouteComparisonResult comparison =
         (!kIsWeb && (totalVertices >= 120 || hazards.length >= 60))
         ? await compute(
@@ -4561,7 +4322,10 @@ class MapScreenState extends State<MapScreen>
       }
       _routeComparison = comparison;
       _activeRouteIndex = activeBuilt;
-      _navigationTracker = NavigationHazardTracker(activeBuilt);
+      _navigationTracker = NavigationHazardTracker(
+        activeBuilt,
+        includeAllDefects: true,
+      );
       _spokenEncounterIds.clear();
       _navHazardState = null;
       _potholesOnRoute = activeBuilt.summary.potholeEncounters
@@ -4612,7 +4376,6 @@ class MapScreenState extends State<MapScreen>
       _hasEvaluatedFewerPotholes = false;
       _isSearchingAlternatives = false;
       _nearestPotholeInfo = '';
-      _nextPotholeEta = null;
       _upcomingHazard = null;
       _routeSwitchSuggestion = null;
       _inProximityWarning = false;
@@ -4626,7 +4389,7 @@ class MapScreenState extends State<MapScreen>
       _isManualRerouting = false;
       _drivingHudNotice = null;
       _isRouteSheetExpanded = false;
-      _isRouteDockMinimized = false;
+      _isRouteDockMinimized = true;
     });
     AppSettings.instance.setRouteActive(false);
     if (widget.isMapActive && !_puckPulseController.isAnimating) {
@@ -4691,39 +4454,19 @@ class MapScreenState extends State<MapScreen>
     final desiredPadding = isLandscape
         ? const EdgeInsets.only(top: 64, bottom: 48, left: 260, right: 72)
         : EdgeInsets.only(
-            top: 150,
-            bottom: _alternativeRoutes.length > 1 ? 255 : 195,
+            top: 210,
+            bottom: _isRouteDockMinimized
+                ? 125
+                : (_alternativeRoutes.length > 1 ? 255 : 195),
             left: 52,
             right: 52,
           );
-
-    final safePadding = _safeCameraFitPadding(desiredPadding);
-    final mlCtrl = _mlController;
-    if (_shouldUseVectorMap && mlCtrl != null) {
-      unawaited(
-        mlCtrl.animateCamera(
-          ml.CameraUpdate.bounds(
-            ml.GeoBox(
-              west: minLng,
-              south: minLat,
-              east: maxLng,
-              north: maxLat,
-            ),
-            padding: safePadding,
-            maxZoom: 17.5,
-          ),
-          animation: const ml.CameraAnimation.ease(
-            duration: Duration(milliseconds: 550),
-          ),
-        ),
-      );
-    }
 
     try {
       _mapController.fitCamera(
         CameraFit.bounds(
           bounds: bounds,
-          padding: safePadding,
+          padding: _safeCameraFitPadding(desiredPadding),
           maxZoom: 17.5,
         ),
       );
@@ -4790,7 +4533,10 @@ class MapScreenState extends State<MapScreen>
         _routePotholeCounts = updatedCounts;
       }
       if (_navigationTracker == null) {
-        _navigationTracker = NavigationHazardTracker(activeBuilt);
+        _navigationTracker = NavigationHazardTracker(
+          activeBuilt,
+          includeAllDefects: true,
+        );
       } else {
         _navigationTracker!.replaceRouteIndex(activeBuilt, keepAlerts: false);
       }
@@ -5412,9 +5158,6 @@ class MapScreenState extends State<MapScreen>
       final nameClean = name.toLowerCase().replaceAll('barangay', '').trim();
       final munClean = mun.toLowerCase();
 
-      final loc = LatLng(lat, lon);
-      final dist = _calculateDistanceKm(refPos, loc);
-
       double score = 0.0;
       if (nameClean == clean) {
         score = 220.0;
@@ -5428,6 +5171,7 @@ class MapScreenState extends State<MapScreen>
       }
 
       if (score > 0) {
+        final dist = _calculateDistanceKm(refPos, LatLng(lat, lon));
         if (dist != double.infinity) {
           score += (1.0 / (dist + 1.0)) * 50.0;
         }
@@ -5530,6 +5274,7 @@ class MapScreenState extends State<MapScreen>
 
   Future<List<Map<String, dynamic>>> _fetchGeoapifyCandidates(
     String normalizedQuery,
+    Future<void> cancel,
   ) async {
     if (_geoapifyApiKey.isEmpty) return [];
     try {
@@ -5551,7 +5296,12 @@ class MapScreenState extends State<MapScreen>
         '/v1/geocode/autocomplete',
         queryParams,
       );
-      final res = await http.get(url).timeout(const Duration(seconds: 4));
+      final res = await getMapResponse(
+        _httpClient,
+        url,
+        timeout: const Duration(seconds: 4),
+        cancel: cancel,
+      );
       if (res.statusCode != 200) return [];
 
       final payload = jsonDecode(res.body) as Map<String, dynamic>;
@@ -5638,6 +5388,7 @@ class MapScreenState extends State<MapScreen>
 
   Future<List<Map<String, dynamic>>> _fetchPhotonOsmCandidates(
     String normalizedQuery,
+    Future<void> cancel,
   ) async {
     try {
       final refPos = _currentPosition ?? _bulacanCenter;
@@ -5648,10 +5399,13 @@ class MapScreenState extends State<MapScreen>
         'limit': '10',
       });
 
-      final res = await http
-          .get(url, headers: {'User-Agent': 'PotholeScannerApp/1.0'})
-          .timeout(const Duration(seconds: 4));
-
+      final res = await getMapResponse(
+        _httpClient,
+        url,
+        headers: {'User-Agent': 'PotholeScannerApp/1.0'},
+        timeout: const Duration(seconds: 4),
+        cancel: cancel,
+      );
       if (res.statusCode != 200) return [];
       final payload = jsonDecode(res.body) as Map<String, dynamic>;
       final features = (payload['features'] as List?) ?? [];
@@ -5739,6 +5493,7 @@ class MapScreenState extends State<MapScreen>
 
   Future<List<Map<String, dynamic>>> _fetchNominatimCandidates(
     String normalizedQuery,
+    Future<void> cancel,
   ) async {
     try {
       final refPos = _currentPosition ?? _bulacanCenter;
@@ -5753,10 +5508,13 @@ class MapScreenState extends State<MapScreen>
         'limit': '10',
       });
 
-      final res = await http
-          .get(url, headers: {'User-Agent': 'RoadSense-GIS/1.0'})
-          .timeout(const Duration(seconds: 4));
-
+      final res = await getMapResponse(
+        _httpClient,
+        url,
+        headers: {'User-Agent': 'RoadSense-GIS/1.0'},
+        timeout: const Duration(seconds: 4),
+        cancel: cancel,
+      );
       if (res.statusCode != 200) return [];
       final List data = jsonDecode(res.body) as List;
       final List<Map<String, dynamic>> results = [];
@@ -5877,24 +5635,25 @@ class MapScreenState extends State<MapScreen>
     }
   }
 
-  Future<void> _fetchSuggestions(String query) async {
+  Future<void> _fetchSuggestions(String query, Completer<void> cancel) async {
     try {
       final normalizedQuery = _normalizeQuery(query);
-
-      final List<Map<String, dynamic>> allCandidates = [];
-
-      // Local instant Bulacan Barangay matches (<1ms)
-      final localMatches = _fetchLocalBarangayCandidates(normalizedQuery);
-      allCandidates.addAll(localMatches);
+      final local = _fetchLocalBarangayCandidates(normalizedQuery);
+      if (_isOffline) {
+        setState(() => _suggestions = local);
+        return;
+      }
+      if (local.isNotEmpty) setState(() => _suggestions = local);
 
       final results = await Future.wait([
-        _fetchPhotonOsmCandidates(normalizedQuery),
-        _fetchNominatimCandidates(normalizedQuery),
-        _fetchGeoapifyCandidates(normalizedQuery),
+        _fetchPhotonOsmCandidates(normalizedQuery, cancel.future),
+        if (!DataSaver.instance.value)
+          _fetchNominatimCandidates(normalizedQuery, cancel.future),
+        if (!DataSaver.instance.value)
+          _fetchGeoapifyCandidates(normalizedQuery, cancel.future),
       ]);
-      for (final list in results) {
-        allCandidates.addAll(list);
-      }
+      if (!mounted || cancel.isCompleted) return;
+      final allCandidates = [...local, ...results.expand((list) => list)];
 
       // Deduplicate results by place name or coordinates
       final List<Map<String, dynamic>> merged = [];
@@ -5928,23 +5687,18 @@ class MapScreenState extends State<MapScreen>
         (a, b) => (b['_score'] as double).compareTo(a['_score'] as double),
       );
 
-      final top5 = merged.take(5).toList();
-
-      if (mounted) {
-        setState(() {
-          _suggestions = top5;
-          _isLoadingSuggestions = false;
-        });
-      }
+      _suggestions = merged.take(5).toList();
     } catch (e) {
-      print("Multi-Source Autocomplete Error: $e");
-      if (mounted) {
-        setState(() => _isLoadingSuggestions = false);
+      if (kDebugMode) debugPrint('Autocomplete failed: ${e.runtimeType}');
+    } finally {
+      if (mounted && !cancel.isCompleted) {
+        setState(() => _suggestionCancel = null);
       }
     }
   }
 
   void _swapOriginDestination() {
+    _clearSuggestions();
     final tempText = _originController.text;
     _originController.text = _searchController.text;
     _searchController.text = tempText;
@@ -6007,7 +5761,7 @@ class MapScreenState extends State<MapScreen>
         setState(() {
           _originController.text = name;
           _customOrigin = selectedLoc;
-          _suggestions = [];
+          _clearSuggestions();
         });
         if (_hasValidDestination()) {
           setState(() => _isSearchPageActive = false);
@@ -6027,7 +5781,7 @@ class MapScreenState extends State<MapScreen>
         setState(() {
           _searchController.text = name;
           _destination = selectedLoc;
-          _suggestions = [];
+          _clearSuggestions();
         });
         if (_hasValidOrigin()) {
           setState(() => _isSearchPageActive = false);
@@ -6056,7 +5810,7 @@ class MapScreenState extends State<MapScreen>
         _originController.text = 'Your location';
         _destination = selectedLoc;
         _customOrigin = null;
-        _suggestions = [];
+        _clearSuggestions();
         _selectedPothole = null;
         _isRoutePlanningMode = true;
         _isNavigating = false;
@@ -6284,7 +6038,7 @@ class MapScreenState extends State<MapScreen>
         }
       }
     } catch (e) {
-      print('OSM Nominatim Geocode Error: $e');
+      if (kDebugMode) debugPrint('OSM Nominatim Geocode Error: $e');
     }
 
     // 1b. Fallback: Query with Province & Country Context if not specified
@@ -6338,7 +6092,7 @@ class MapScreenState extends State<MapScreen>
         }
       }
     } catch (e) {
-      print('Photon OSM Geocode Error: $e');
+      if (kDebugMode) debugPrint('Photon OSM Geocode Error: $e');
     }
 
     // 3. Fallback: ORS Geocoding API
@@ -6378,7 +6132,7 @@ class MapScreenState extends State<MapScreen>
           }
         }
       } catch (e) {
-        print('ORS Geocoding error for "$text": $e');
+        if (kDebugMode) debugPrint('ORS Geocoding error: ${e.runtimeType}');
       }
     }
 
@@ -6664,7 +6418,7 @@ class MapScreenState extends State<MapScreen>
         }
       }
     } catch (e) {
-      print('Project-OSRM Routing Error: $e');
+      if (kDebugMode) debugPrint('Project-OSRM Routing Error: $e');
     }
 
     // 2. Secondary Fallback: OpenRouteService Directions API
@@ -6734,7 +6488,7 @@ class MapScreenState extends State<MapScreen>
           }
         }
       } catch (e) {
-        print('ORS fallback routing attempt failed: $e');
+        if (kDebugMode) debugPrint('ORS fallback routing attempt failed: $e');
       }
     }
 
@@ -6993,22 +6747,31 @@ class MapScreenState extends State<MapScreen>
     }
 
     try {
-      Position? lastKnown = await Geolocator.getLastKnownPosition();
-      if (lastKnown != null && mounted) {
+      Position? lastKnown;
+      try {
+        lastKnown = await Geolocator.getLastKnownPosition();
+      } catch (_) {
+        // A device may support live updates without a cached position.
+      }
+      if (lastKnown != null &&
+          mounted &&
+          _currentPosition == null &&
+          !_useMockLocation &&
+          lastKnown.accuracy > 0 &&
+          usablePhotoPosition(
+            lastKnown,
+            widget.gpsClock?.call() ?? DateTime.now(),
+          )) {
         final lastPos = LatLng(lastKnown.latitude, lastKnown.longitude);
         setState(() {
-          if (!_useMockLocation && _currentPosition == null) {
-            _currentPosition = lastPos;
-            _cachedGlobalPosition = lastPos;
-          }
+          _currentPosition = lastPos;
           _isLoadingLocation = false;
         });
-        if (!_useMockLocation && _animatedPuckPositionNotifier.value == null) {
-          _gpsSmoother.reset(position: lastPos);
-          _animatedPuckPositionNotifier.value = lastPos;
-        }
-        _startFollowing();
+        _liveGps.reset(position: lastPos);
+        _animatedPuckPositionNotifier.value = lastPos;
       }
+      if (!mounted) return;
+      _startFollowing();
 
       Position position = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
@@ -7016,41 +6779,16 @@ class MapScreenState extends State<MapScreen>
           timeLimit: Duration(seconds: 5),
         ),
       );
-      final livePosition = LatLng(position.latitude, position.longitude);
-      _lastRealGpsPosition = livePosition;
-
-      if (mounted) {
-        setState(() {
-          _lastGpsAccuracyMeters = position.accuracy;
-          _lastGpsSpeedMps = position.speed;
-          _lastGpsTimestamp = position.timestamp;
-          if (!_useMockLocation) {
-            _currentPosition = livePosition;
-            _cachedGlobalPosition = livePosition;
-          }
-          _isLoadingLocation = false;
-        });
-        if (!_useMockLocation) {
-          _animatePuckTo(
-            livePosition,
-            timestamp: position.timestamp,
-            speedMps: position.speed,
-            headingDeg: position.heading >= 0 ? position.heading : null,
-          );
-        }
-        if (_currentPosition != null) {
-          _checkPotholeProximity(_currentPosition!);
-        }
-        _startFollowing();
-      }
+      if (!mounted) return;
+      _onGpsPosition(position);
+      setState(() => _isLoadingLocation = false);
     } catch (e) {
-      print('Location fetch error or timeout: $e');
+      if (mounted && _gpsAccuracy.value == null) _gpsAccuracy.unavailable();
+      if (kDebugMode) debugPrint('Location fetch error or timeout: $e');
       if (mounted) {
-        setState(() {
-          _isLoadingLocation = false;
-          _currentPosition ??= _cachedGlobalPosition ?? _bulacanCenter;
-        });
-        _startFollowing();
+        // The map's default center is never a position fix.
+        setState(() => _isLoadingLocation = false);
+        if (_positionSubscription == null) _startFollowing();
       }
     }
   }
@@ -7336,8 +7074,7 @@ class MapScreenState extends State<MapScreen>
                               icon: Icons.engineering_rounded,
                               iconColor: AppDesign.accent(isDarkNow),
                               title: 'RECOMMENDED ACTION',
-                              value:
-                                  pothole.correctiveMeasure,
+                              value: pothole.correctiveMeasure,
                             ),
                           ),
                           const SizedBox(width: 10),
@@ -7470,7 +7207,7 @@ class MapScreenState extends State<MapScreen>
                             ),
                             const SizedBox(height: 10),
                             Text(
-                              'Standard Corrective Measure',
+                              'Recommended Action',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w600,
@@ -8171,7 +7908,11 @@ class MapScreenState extends State<MapScreen>
     final originQuery = _originController.text.trim();
     if (destQuery.isEmpty) return;
 
-    setState(() => _isRouting = true);
+    final top = _suggestions.firstOrNull;
+    setState(() {
+      _clearSuggestions();
+      _isRouting = true;
+    });
 
     try {
       if (!_isRoutePlanningMode) {
@@ -8180,8 +7921,7 @@ class MapScreenState extends State<MapScreen>
         String placeName = destQuery;
         String placeAddr = '';
 
-        if (_suggestions.isNotEmpty) {
-          final top = _suggestions.first;
+        if (top != null) {
           final lat = double.tryParse(top['lat'].toString()) ?? 0;
           final lon = double.tryParse(top['lon'].toString()) ?? 0;
           if (lat != 0 && lon != 0) {
@@ -8221,7 +7961,7 @@ class MapScreenState extends State<MapScreen>
         setState(() {
           _destination = destLoc;
           _selectedPothole = null;
-          _suggestions = [];
+          _clearSuggestions();
           _searchedPlace = {
             'name': placeName,
             'address': placeAddr.isNotEmpty
@@ -8271,7 +8011,7 @@ class MapScreenState extends State<MapScreen>
 
       await _calculateRoute(destLoc, customOrigin: originLoc);
     } catch (e) {
-      print('Routing Error: $e');
+      if (kDebugMode) debugPrint('Routing Error: $e');
       setState(() => _isRouting = false);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -8397,6 +8137,31 @@ class MapScreenState extends State<MapScreen>
     } catch (_) {
       return RoadHazardMarker.sizeForZoom(15);
     }
+  }
+
+  Object _routeMarkerKey(PotholeMarker marker) {
+    final docId = marker.docId?.trim();
+    if (docId != null && docId.isNotEmpty) return docId;
+    return marker.id == null ? marker.location : 'local_${marker.id}';
+  }
+
+  bool _isMarkerOnRoute(PotholeMarker marker) =>
+      _activeRouteIndex?.matchedHazardKeys.contains(_routeMarkerKey(marker)) ??
+      false;
+
+  Widget _highlightRouteMarker(PotholeMarker marker, Widget icon) {
+    if (!_isMarkerOnRoute(marker)) return icon;
+    return Semantics(
+      label: 'On selected route',
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.white, width: 1.5),
+        ),
+        child: Padding(padding: const EdgeInsets.all(1.5), child: icon),
+      ),
+    );
   }
 
   Widget _buildUnifiedPotholeIcon({
@@ -8692,15 +8457,18 @@ class MapScreenState extends State<MapScreen>
     required PotholeMarker pothole,
     required bool isSelected,
     required bool isDark,
-  }) => RoadHazardMarker(
-    primaryDefect: pothole.primaryDefect,
-    secondaryDefects: DpwhStandards.extractDetectionClassNames(
-      pothole.detections,
+  }) => _highlightRouteMarker(
+    pothole,
+    RoadHazardMarker(
+      primaryDefect: pothole.primaryDefect,
+      secondaryDefects: DpwhStandards.extractDetectionClassNames(
+        pothole.detections,
+      ),
+      status: pothole.status,
+      size: 34,
+      isSelected: isSelected,
+      compact: false,
     ),
-    status: pothole.status,
-    size: 34,
-    isSelected: isSelected,
-    compact: false,
   );
 
   @override
@@ -8873,7 +8641,8 @@ class MapScreenState extends State<MapScreen>
                       child: ClipRect(
                         child: TweenAnimationBuilder<double>(
                           tween: Tween<double>(
-                            end: (_isNavigating &&
+                            end:
+                                (_isNavigating &&
                                     _drivingCameraAngle ==
                                         DrivingCameraAngle.chase3D &&
                                     _followMode != FollowMode.none)
@@ -8896,971 +8665,1004 @@ class MapScreenState extends State<MapScreen>
                             );
                           },
                           child: RepaintBoundary(
-                            child: _shouldUseVectorMap
-                                ? _buildMobileMapLibreMap(isDark)
-                                : FlutterMap(
-                        mapController: _mapController,
-                        options: MapOptions(
-                          initialCenter: _currentPosition ?? _bulacanCenter,
-                          initialZoom: 15.0,
-                          minZoom: 3.0,
-                          maxZoom: 19.0,
-                          interactionOptions: InteractionOptions(
-                            flags: InteractiveFlag.all,
-                            pinchMoveThreshold: 35.0,
-                            scrollWheelVelocity: 0.005,
-                          ),
-                          onPositionChanged: _onMapPositionChanged,
-                          onTap: (_, point) {
-                            if (_isNavigating) return;
-                            if (_isPlacingMarker) {
-                              setState(() => _pendingMarkerLocation = point);
-                              _animatedMapMove(
-                                point,
-                                _mapController.camera.zoom,
-                              );
-                            } else if (_isEditingDevLocation) {
-                              setState(() => _pendingDevLocation = point);
-                            } else if (_isChoosingLocationOnMap) {
-                              _animatedMapMove(
-                                point,
-                                _mapController.camera.zoom,
-                              );
-                            } else {
-                              // Check if user tapped directly on an alternative route line
-                              if (_alternativeRoutes.length > 1) {
-                                int? tappedIndex;
-                                double minD = double.infinity;
-                                final double zoom = _mapController.camera.zoom;
-                                final double threshold =
-                                    (60000.0 / (1 << zoom.floor())).clamp(
-                                      30.0,
-                                      200.0,
+                            child: FlutterMap(
+                              mapController: _mapController,
+                              options: MapOptions(
+                                initialCenter:
+                                    _currentPosition ?? _bulacanCenter,
+                                initialZoom: 15.0,
+                                minZoom: 3.0,
+                                maxZoom: 19.0,
+                                interactionOptions: InteractionOptions(
+                                  flags: InteractiveFlag.all,
+                                  pinchMoveThreshold: 35.0,
+                                  scrollWheelVelocity: 0.005,
+                                ),
+                                onPositionChanged: _onMapPositionChanged,
+                                onTap: (_, point) {
+                                  if (_isNavigating) return;
+                                  if (_isPlacingMarker) {
+                                    setState(
+                                      () => _pendingMarkerLocation = point,
                                     );
-
-                                for (
-                                  int i = 0;
-                                  i < _alternativeRoutes.length;
-                                  i++
-                                ) {
-                                  final d = _distancePointToRouteMeters(
-                                    point,
-                                    _alternativeRoutes[i],
-                                  );
-                                  if (d <= threshold && d < minD) {
-                                    minD = d;
-                                    tappedIndex = i;
-                                  }
-                                }
-
-                                if (tappedIndex != null) {
-                                  _selectActiveRoute(tappedIndex);
-                                  return;
-                                }
-                              }
-
-                              if (_selectedPothole != null ||
-                                  _searchedPlace != null) {
-                                setState(() {
-                                  _selectedPothole = null;
-                                  _searchedPlace = null;
-                                });
-                              }
-
-                              if (_isRoutePlanningMode ||
-                                  (_destination != null && !_isNavigating)) {
-                                final String coordStr =
-                                    '${point.latitude.toStringAsFixed(5)}, ${point.longitude.toStringAsFixed(5)}';
-                                if (_isEditingOrigin) {
-                                  setState(() {
-                                    _customOrigin = point;
-                                    _originController.text = coordStr;
-                                    _suggestions = [];
-                                  });
-                                  _reverseGeocodeLabel(point).then((label) {
-                                    if (mounted &&
-                                        _customOrigin == point &&
-                                        label.isNotEmpty) {
-                                      setState(
-                                        () => _originController.text = label,
-                                      );
-                                    }
-                                  });
-                                  final LatLng? dest =
-                                      _destination ??
-                                      (_routePoints.isNotEmpty
-                                          ? _routePoints.last
-                                          : null);
-                                  if (dest != null) {
-                                    setState(() {
-                                      _rubberBandActiveRoute(
-                                        newStart: point,
-                                        newEnd: dest,
-                                      );
-                                    });
-                                    unawaited(
-                                      _calculateRoute(
-                                        dest,
-                                        customOrigin: point,
-                                        fitCamera: false,
-                                        silent: true,
-                                      ),
-                                    );
-                                  }
-                                } else {
-                                  final LatLng start =
-                                      (_originController.text.trim() ==
-                                              'Your location' ||
-                                          _originController.text
-                                              .trim()
-                                              .isEmpty ||
-                                          _customOrigin == null)
-                                      ? (_currentPosition ?? _bulacanCenter)
-                                      : _customOrigin!;
-                                  setState(() {
-                                    _destination = point;
-                                    _searchController.text = coordStr;
-                                    if (_originController.text.trim().isEmpty) {
-                                      _originController.text = 'Your location';
-                                      _customOrigin = null;
-                                    }
-                                    _suggestions = [];
-                                    _rubberBandActiveRoute(
-                                      newStart: start,
-                                      newEnd: point,
-                                    );
-                                  });
-                                  _reverseGeocodeLabel(point).then((label) {
-                                    if (mounted &&
-                                        _destination == point &&
-                                        label.isNotEmpty) {
-                                      setState(
-                                        () => _searchController.text = label,
-                                      );
-                                    }
-                                  });
-                                  unawaited(
-                                    _calculateRoute(
+                                    _animatedMapMove(
                                       point,
-                                      customOrigin: start,
-                                      fitCamera: false,
-                                      silent: true,
-                                    ),
-                                  );
-                                }
-                              }
-                            }
-                          },
-                        ),
-                        children: [
-                          TileLayer(
-                            tileProvider: _tileProvider,
-                            urlTemplate:
-                                'https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
-                            subdomains: const ['0', '1', '2', '3'],
-                            userAgentPackageName: 'com.example.my_flutter_app',
-                            evictErrorTileStrategy:
-                                EvictErrorTileStrategy.notVisible,
-                            reset: _tileLayerResetController.stream,
-                            tileDisplay: const TileDisplay.fadeIn(
-                              duration: Duration(milliseconds: 100),
-                            ),
-                            panBuffer: 1,
-                            keepBuffer: 2,
-                            minZoom: 3,
-                            maxZoom: 20,
-                            maxNativeZoom: 20,
-                          ),
-                          // Route Polylines (Google Maps Style: Bold Main + Cased Alternatives)
-                          if (_alternativeRoutes.isNotEmpty)
-                            if (_isNavigating && activeRoutePolyline.length >= 2)
-                              ValueListenableBuilder<LatLng?>(
-                                valueListenable: _animatedPuckPositionNotifier,
-                                builder: (context, puckPos, _) {
-                                  final List<LatLng> displayRoute =
-                                      puckPos != null
-                                      ? _remainingRouteFromUser(
-                                          activeRoutePolyline,
-                                          puckPos,
-                                        )
-                                      : activeRoutePolyline;
-                                  return Stack(
-                                    children: [
-                                      PolylineLayer(
-                                        polylines: [
-                                          if (!_isDraggingEndpoint &&
-                                              _isNavOverview)
-                                            for (final entry
-                                                in _alternativeRoutes
-                                                    .asMap()
-                                                    .entries
-                                                    .where(
-                                                      (e) =>
-                                                          e.key !=
-                                                          _selectedRouteIndex,
-                                                    )) ...[
-                                              Polyline(
-                                                points: entry.value,
-                                                color: isDark
-                                                    ? const Color(0xFF1E293B)
-                                                    : const Color(0xFFCBD5E1),
-                                                strokeWidth: 7.8,
-                                                strokeCap: StrokeCap.round,
-                                                strokeJoin: StrokeJoin.round,
-                                              ),
-                                              Polyline(
-                                                points: entry.value,
-                                                color: isDark
-                                                    ? const Color(0xFF64748B)
-                                                    : const Color(0xFF94A3B8),
-                                                strokeWidth: 4.8,
-                                                strokeCap: StrokeCap.round,
-                                                strokeJoin: StrokeJoin.round,
-                                              ),
-                                            ],
-                                          ..._buildEndpointConnectorPolylines(
-                                            displayRoute,
-                                          ),
-                                          Polyline(
-                                            points: displayRoute,
-                                            color: const Color(0xFF0B4DB8),
-                                            strokeWidth: 13.0,
-                                            strokeCap: StrokeCap.round,
-                                            strokeJoin: StrokeJoin.round,
-                                          ),
-                                          Polyline(
-                                            points: displayRoute,
-                                            color: const Color(0xFF00B8FF),
-                                            strokeWidth: 8.0,
-                                            strokeCap: StrokeCap.round,
-                                            strokeJoin: StrokeJoin.round,
-                                          ),
-                                        ],
-                                      ),
-                                      ..._buildDrivingTurnArrowOverlay(
-                                        displayRoute,
-                                      ),
-                                    ],
-                                  );
-                                },
-                              )
-                            else
-                              PolylineLayer(
-                                polylines: [
-                                  // 1. Draw unselected alternative routes with subtle casing (hidden while dragging endpoints or in 3D driving view)
-                                  if (!_isDraggingEndpoint &&
-                                      (!_isNavigating || _isNavOverview))
-                                    for (final entry
-                                        in _alternativeRoutes
-                                            .asMap()
-                                            .entries
-                                            .where(
-                                              (e) =>
-                                                  e.key != _selectedRouteIndex,
-                                            )) ...[
-                                      Polyline(
-                                        points: entry.value,
-                                        color: isDark
-                                            ? const Color(0xFF1E293B)
-                                            : const Color(0xFFCBD5E1),
-                                        strokeWidth: 7.8,
-                                        strokeCap: StrokeCap.round,
-                                        strokeJoin: StrokeJoin.round,
-                                      ),
-                                      Polyline(
-                                        points: entry.value,
-                                        color: isDark
-                                            ? const Color(0xFF64748B)
-                                            : const Color(0xFF94A3B8),
-                                        strokeWidth: 4.8,
-                                        strokeCap: StrokeCap.round,
-                                        strokeJoin: StrokeJoin.round,
-                                      ),
-                                    ],
-                                  ..._buildEndpointConnectorPolylines(
-                                    activeRoutePolyline,
-                                  ),
-                                  // 2. Draw selected main route with high-contrast driving casing & core
-                                  Polyline(
-                                    points: activeRoutePolyline,
-                                    color: _isNavigating
-                                        ? const Color(0xFF0B4DB8)
-                                        : AppDesign.brandHover.withValues(
-                                            alpha: 0.55,
-                                          ),
-                                    strokeWidth: _isNavigating ? 13.0 : 11.5,
-                                    strokeCap: StrokeCap.round,
-                                    strokeJoin: StrokeJoin.round,
-                                  ),
-                                  Polyline(
-                                    points: activeRoutePolyline,
-                                    color: _isNavigating
-                                        ? const Color(0xFF00B8FF)
-                                        : AppDesign.brand,
-                                    strokeWidth: _isNavigating ? 8.0 : 6.5,
-                                    strokeCap: StrokeCap.round,
-                                    strokeJoin: StrokeJoin.round,
-                                  ),
-                                ],
-                              )
-                          else if (_routePoints.isNotEmpty)
-                            PolylineLayer(
-                              polylines: [
-                                ..._buildEndpointConnectorPolylines(_routePoints),
-                                Polyline(
-                                  points: _routePoints,
-                                  color: AppDesign.accent(
-                                    isDark,
-                                  ).withValues(alpha: 0.5),
-                                  strokeWidth: 10.0,
-                                  strokeCap: StrokeCap.round,
-                                  strokeJoin: StrokeJoin.round,
-                                ),
-                                Polyline(
-                                  points: _routePoints,
-                                  color: AppDesign.accent(isDark),
-                                  strokeWidth: 6.0,
-                                  strokeCap: StrokeCap.round,
-                                  strokeJoin: StrokeJoin.round,
-                                ),
-                              ],
-                            ),
-                          if (_selectedStepIndex != null &&
-                              _selectedStepIndex! < _routeSteps.length &&
-                              activeRoutePolyline.length >= 2)
-                            ..._buildStepTurnArrowOverlay(
-                              activeRoutePolyline,
-                              _routeSteps[_selectedStepIndex!].location,
-                            ),
-                          // User proximity indicator circle (smoothly follows animated puck)
-                          if (showMarkers)
-                            ValueListenableBuilder<LatLng?>(
-                              valueListenable: _animatedPuckPositionNotifier,
-                              builder: (context, puckPos, _) {
-                                final effectivePos =
-                                    puckPos ?? _currentPosition;
-                                if (effectivePos == null) {
-                                  return const SizedBox.shrink();
-                                }
-                                return CircleLayer(
-                                  circles: [
-                                    CircleMarker(
-                                      point: effectivePos,
-                                      radius: _proximityCircleRadiusMeters,
-                                      useRadiusInMeter: true,
-                                      color: _inProximityWarning
-                                          ? Colors.red.withValues(alpha: 0.5)
-                                          : Colors.blue.withValues(alpha: 0.15),
-                                      borderColor: _inProximityWarning
-                                          ? Colors.red.withValues(alpha: 0.9)
-                                          : const Color(0xAA1E88E5),
-                                      borderStrokeWidth: _inProximityWarning
-                                          ? 6
-                                          : 3,
-                                    ),
-                                  ],
-                                );
-                              },
-                            ),
-                          // Blue user location marker (60 FPS smooth interpolation + breathing radar halo)
-                          ValueListenableBuilder<LatLng?>(
-                            valueListenable: _animatedPuckPositionNotifier,
-                            builder: (context, puckPos, _) {
-                              final effectivePos = puckPos ?? _currentPosition;
-                              if (effectivePos == null) {
-                                return const SizedBox.shrink();
-                              }
-                              return MarkerLayer(
-                                markers: [
-                                  Marker(
-                                    point: effectivePos,
-                                    width: 160,
-                                    height: 160,
-                                    rotate: false,
-                                    child: RepaintBoundary(
-                                      child: ValueListenableBuilder<double?>(
-                                        valueListenable: _lastHeadingNotifier,
-                                        builder:
-                                            (context, headingValue, child) {
-                                              return Transform.rotate(
-                                                alignment: Alignment.center,
-                                                angle:
-                                                    (headingValue ?? 0) *
-                                                    (3.14159 / 180),
-                                                child: child,
-                                              );
-                                            },
-                                        child: Stack(
-                                          alignment: Alignment.center,
-                                          children: [
-                                            if (!_isNavigating) ...[
-                                              // 1. Google Maps Breathing Radar Pulse Halo
-                                              AnimatedBuilder(
-                                                animation: _puckPulseController,
-                                                builder: (context, _) {
-                                                  final t =
-                                                      _puckPulseController.value;
-                                                  final haloSize =
-                                                      22.0 + t * 42.0;
-                                                  final haloOpacity =
-                                                      (1.0 - t) * 0.42;
-                                                  return Container(
-                                                    width: haloSize,
-                                                    height: haloSize,
-                                                    decoration: BoxDecoration(
-                                                      shape: BoxShape.circle,
-                                                      color:
-                                                          const Color(
-                                                            0xFF1A73E8,
-                                                          ).withValues(
-                                                            alpha: haloOpacity,
-                                                          ),
-                                                    ),
-                                                  );
-                                                },
-                                              ),
-                                              // 2. Directional Vision Cone
-                                              CustomPaint(
-                                                size: const Size(160, 160),
-                                                painter: VisionConePainter(),
-                                              ),
-                                            ],
-                                            // 3. Center Puck (Google Maps 3D Vehicle/Walker Avatar when navigating, Blue Dot otherwise)
-                                            if (_isNavigating)
-                                              GestureDetector(
-                                                onTap: () =>
-                                                    _showVehicleProfilePickerSheet(
-                                                      isDark,
-                                                    ),
-                                                child:
-                                                    _buildNavigationVehiclePuck(),
-                                              )
-                                            else
-                                              Container(
-                                                width: 22,
-                                                height: 22,
-                                                decoration: BoxDecoration(
-                                                  shape: BoxShape.circle,
-                                                  color: Colors.blue.shade600,
-                                                  boxShadow: const [
-                                                    BoxShadow(
-                                                      color: Colors.black26,
-                                                      blurRadius: 10,
-                                                      spreadRadius: 2,
-                                                    ),
-                                                  ],
-                                                  border: Border.all(
-                                                    color: Colors.white,
-                                                    width: 3,
-                                                  ),
-                                                ),
-                                              ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                          ),
-                          MarkerLayer(
-                            markers: [
-                              if (showMarkers) ...[
-                                ..._getVisibleClusters().map((cluster) {
-                                  if (cluster.isSingle) {
-                                    final pothole = cluster.singleItem;
-                                    final bool isSelected =
-                                        _selectedPothole != null &&
-                                        (_selectedPothole == pothole ||
-                                            (_selectedPothole!.docId != null &&
-                                                pothole.docId != null &&
-                                                _selectedPothole!.docId ==
-                                                    pothole.docId) ||
-                                            (_selectedPothole!
-                                                        .location
-                                                        .latitude ==
-                                                    pothole.location.latitude &&
-                                                _selectedPothole!
-                                                        .location
-                                                        .longitude ==
-                                                    pothole
-                                                        .location
-                                                        .longitude));
-                                    final double baseMarkerSize =
-                                        _getDynamicMarkerSize();
-                                    final double dynamicSize = isSelected
-                                        ? (baseMarkerSize * 1.35).clamp(
-                                            24.0,
-                                            56.0,
-                                          )
-                                        : baseMarkerSize;
-
-                                    final double hitSize = math.max(
-                                      48.0,
-                                      dynamicSize,
+                                      _mapController.camera.zoom,
                                     );
-
-                                    return Marker(
-                                      key: ValueKey(
-                                        'detected_${pothole.id ?? pothole.docId ?? pothole.timestamp.millisecondsSinceEpoch}',
-                                      ),
-                                      point: pothole.location,
-                                      width: hitSize,
-                                      height: hitSize,
-                                      child: Semantics(
-                                        button: true,
-                                        label:
-                                            '${DpwhStandards.classify(pothole.primaryDefect).name}, ${pothole.status}',
-                                        child: GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
-                                          onTap: () {
-                                            if (DeveloperMarkers.owns(
-                                              pothole.docId,
-                                            )) {
-                                              _startMarkerPlacement(pothole);
-                                              return;
-                                            }
-
-                                            HapticFeedback.selectionClick();
-                                            setState(() {
-                                              _selectedPothole = pothole;
-                                              _expandedClusterId = null;
-                                            });
-                                            _animatedMapMove(
-                                              pothole.location,
-                                              17.5,
-                                            );
-                                          },
-                                          child: Center(
-                                            child: _buildUnifiedPotholeIcon(
-                                              status: pothole.status,
-                                              severity: pothole.overallSeverity,
-                                              primaryDefect:
-                                                  pothole.primaryDefect,
-                                              secondaryDefects: DpwhStandards
-                                                  .extractDetectionClassNames(
-                                                    pothole.detections,
-                                                  ),
-                                              count: pothole.potholeCount,
-                                              size: dynamicSize,
-                                              isSelected: isSelected,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    );
-                                  }
-
-                                  // Multiple distinct potholes within 10m tolerance
-                                  final bool isExpanded =
-                                      _expandedClusterId == cluster.id;
-
-                                  if (isExpanded) {
-                                    final count = cluster.items.length;
-                                    final double radius = count <= 2
-                                        ? 46.0
-                                        : (count <= 4 ? 54.0 : 64.0);
-                                    final double boxSize = (radius + 28.0) * 2;
-
-                                    return Marker(
-                                      key: ValueKey('spider_${cluster.id}'),
-                                      point: cluster.center,
-                                      width: boxSize,
-                                      height: boxSize,
-                                      child: _buildSpiderClusterMarker(
-                                        cluster,
-                                        isDark,
-                                      ),
+                                  } else if (_isEditingDevLocation) {
+                                    setState(() => _pendingDevLocation = point);
+                                  } else if (_isChoosingLocationOnMap) {
+                                    _animatedMapMove(
+                                      point,
+                                      _mapController.camera.zoom,
                                     );
                                   } else {
-                                    // Unexpanded 10m Cluster Marker
-                                    final double clusterDiameter =
-                                        (_getDynamicMarkerSize() + 4)
-                                            .clamp(24.0, 36.0);
-                                    final int dominantClassId =
-                                        _dominantClusterClassId(cluster.items);
-                                    return Marker(
-                                      key: ValueKey('cluster_${cluster.id}'),
-                                      point: cluster.center,
-                                      width: 44,
-                                      height: 44,
-                                      child: GestureDetector(
-                                        onTap: () {
+                                    // Check if user tapped directly on an alternative route line
+                                    if (_alternativeRoutes.length > 1) {
+                                      int? tappedIndex;
+                                      double minD = double.infinity;
+                                      final double zoom =
+                                          _mapController.camera.zoom;
+                                      final double threshold =
+                                          (60000.0 / (1 << zoom.floor())).clamp(
+                                            30.0,
+                                            200.0,
+                                          );
+
+                                      for (
+                                        int i = 0;
+                                        i < _alternativeRoutes.length;
+                                        i++
+                                      ) {
+                                        final d = _distancePointToRouteMeters(
+                                          point,
+                                          _alternativeRoutes[i],
+                                        );
+                                        if (d <= threshold && d < minD) {
+                                          minD = d;
+                                          tappedIndex = i;
+                                        }
+                                      }
+
+                                      if (tappedIndex != null) {
+                                        _selectActiveRoute(tappedIndex);
+                                        return;
+                                      }
+                                    }
+
+                                    if (_selectedPothole != null ||
+                                        _searchedPlace != null) {
+                                      setState(() {
+                                        _selectedPothole = null;
+                                        _searchedPlace = null;
+                                      });
+                                    }
+
+                                    if (_isRoutePlanningMode ||
+                                        (_destination != null &&
+                                            !_isNavigating)) {
+                                      final String coordStr =
+                                          '${point.latitude.toStringAsFixed(5)}, ${point.longitude.toStringAsFixed(5)}';
+                                      if (_isEditingOrigin) {
+                                        setState(() {
+                                          _customOrigin = point;
+                                          _originController.text = coordStr;
+                                          _clearSuggestions();
+                                        });
+                                        _reverseGeocodeLabel(point).then((
+                                          label,
+                                        ) {
+                                          if (mounted &&
+                                              _customOrigin == point &&
+                                              label.isNotEmpty) {
+                                            setState(
+                                              () => _originController.text =
+                                                  label,
+                                            );
+                                          }
+                                        });
+                                        final LatLng? dest =
+                                            _destination ??
+                                            (_routePoints.isNotEmpty
+                                                ? _routePoints.last
+                                                : null);
+                                        if (dest != null) {
                                           setState(() {
-                                            _expandedClusterId = cluster.id;
+                                            _rubberBandActiveRoute(
+                                              newStart: point,
+                                              newEnd: dest,
+                                            );
                                           });
-                                          _animatedMapMove(
-                                            cluster.center,
-                                            _mapController.camera.zoom.clamp(
-                                              16.0,
-                                              18.5,
+                                          unawaited(
+                                            _calculateRoute(
+                                              dest,
+                                              customOrigin: point,
+                                              fitCamera: false,
+                                              silent: true,
                                             ),
                                           );
-                                        },
-                                        child: Stack(
-                                          clipBehavior: Clip.none,
+                                        }
+                                      } else {
+                                        final LatLng start =
+                                            (_originController.text.trim() ==
+                                                    'Your location' ||
+                                                _originController.text
+                                                    .trim()
+                                                    .isEmpty ||
+                                                _customOrigin == null)
+                                            ? (_currentPosition ??
+                                                  _bulacanCenter)
+                                            : _customOrigin!;
+                                        setState(() {
+                                          _destination = point;
+                                          _searchController.text = coordStr;
+                                          if (_originController.text
+                                              .trim()
+                                              .isEmpty) {
+                                            _originController.text =
+                                                'Your location';
+                                            _customOrigin = null;
+                                          }
+                                          _clearSuggestions();
+                                          _rubberBandActiveRoute(
+                                            newStart: start,
+                                            newEnd: point,
+                                          );
+                                        });
+                                        _reverseGeocodeLabel(point).then((
+                                          label,
+                                        ) {
+                                          if (mounted &&
+                                              _destination == point &&
+                                              label.isNotEmpty) {
+                                            setState(
+                                              () => _searchController.text =
+                                                  label,
+                                            );
+                                          }
+                                        });
+                                        unawaited(
+                                          _calculateRoute(
+                                            point,
+                                            customOrigin: start,
+                                            fitCamera: false,
+                                            silent: true,
+                                          ),
+                                        );
+                                      }
+                                    }
+                                  }
+                                },
+                              ),
+                              children: [
+                                TileLayer(
+                                  tileProvider: _tileProvider,
+                                  urlTemplate:
+                                      'https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}',
+                                  subdomains: const ['0', '1', '2', '3'],
+                                  userAgentPackageName:
+                                      'com.example.my_flutter_app',
+                                  evictErrorTileStrategy:
+                                      EvictErrorTileStrategy.notVisible,
+                                  reset: _tileLayerResetController.stream,
+                                  tileDisplay: const TileDisplay.fadeIn(
+                                    duration: Duration(milliseconds: 100),
+                                  ),
+                                  panBuffer: DataSaver.instance.panBuffer(1),
+                                  keepBuffer: 2,
+                                  minZoom: 3,
+                                  maxZoom: 20,
+                                  maxNativeZoom:
+                                      DataSaver.instance.maxNativeZoom,
+                                ),
+                                // Route Polylines (Google Maps Style: Bold Main + Cased Alternatives)
+                                if (_alternativeRoutes.isNotEmpty)
+                                  if (_isNavigating &&
+                                      activeRoutePolyline.length >= 2)
+                                    ValueListenableBuilder<LatLng?>(
+                                      valueListenable:
+                                          _animatedPuckPositionNotifier,
+                                      builder: (context, puckPos, _) {
+                                        final List<LatLng> displayRoute =
+                                            puckPos != null
+                                            ? _remainingRouteFromUser(
+                                                activeRoutePolyline,
+                                                puckPos,
+                                              )
+                                            : activeRoutePolyline;
+                                        return Stack(
                                           children: [
-                                            Container(
-                                              width: clusterDiameter,
-                                              height: clusterDiameter,
-                                              decoration: BoxDecoration(
-                                                shape: BoxShape.circle,
-                                                color: const Color(0xFF9333EA),
-                                                border: Border.all(
-                                                  color: Colors.white,
-                                                  width: 2.2,
-                                                ),
-                                                boxShadow: const [
-                                                  BoxShadow(
-                                                    color: Colors.black38,
-                                                    blurRadius: 6,
-                                                    offset: Offset(0, 2),
-                                                  ),
-                                                ],
-                                              ),
-                                              child: Center(
-                                                child: RoadDefectGlyph(
-                                                  classId: dominantClassId,
-                                                  color: Colors.white,
-                                                  size: (clusterDiameter * 0.62)
-                                                      .clamp(14.0, 23.0),
-                                                ),
-                                              ),
-                                            ),
-                                            Positioned(
-                                              top: -2,
-                                              right: -2,
-                                              child: Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 5,
-                                                      vertical: 1.5,
+                                            PolylineLayer(
+                                              polylines: [
+                                                if (!_isDraggingEndpoint &&
+                                                    _isNavOverview)
+                                                  for (final entry
+                                                      in _alternativeRoutes
+                                                          .asMap()
+                                                          .entries
+                                                          .where(
+                                                            (e) =>
+                                                                e.key !=
+                                                                _selectedRouteIndex,
+                                                          )) ...[
+                                                    Polyline(
+                                                      points: entry.value,
+                                                      color: isDark
+                                                          ? const Color(
+                                                              0xFF1E293B,
+                                                            )
+                                                          : const Color(
+                                                              0xFFCBD5E1,
+                                                            ),
+                                                      strokeWidth: 7.8,
+                                                      strokeCap:
+                                                          StrokeCap.round,
+                                                      strokeJoin:
+                                                          StrokeJoin.round,
                                                     ),
-                                                decoration: BoxDecoration(
-                                                  color: const Color(
-                                                    0xFF00796B,
-                                                  ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(10),
-                                                  border: Border.all(
-                                                    color: Colors.white,
-                                                    width: 1.2,
-                                                  ),
-                                                  boxShadow: const [
-                                                    BoxShadow(
-                                                      color: Colors.black26,
-                                                      blurRadius: 3,
-                                                      offset: Offset(0, 1),
+                                                    Polyline(
+                                                      points: entry.value,
+                                                      color: isDark
+                                                          ? const Color(
+                                                              0xFF64748B,
+                                                            )
+                                                          : const Color(
+                                                              0xFF94A3B8,
+                                                            ),
+                                                      strokeWidth: 4.8,
+                                                      strokeCap:
+                                                          StrokeCap.round,
+                                                      strokeJoin:
+                                                          StrokeJoin.round,
                                                     ),
                                                   ],
+                                                ..._buildEndpointConnectorPolylines(
+                                                  displayRoute,
                                                 ),
-                                                child: Text(
-                                                  '${cluster.items.length}',
-                                                  style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 9.5,
-                                                    fontWeight: FontWeight.bold,
+                                                Polyline(
+                                                  points: displayRoute,
+                                                  color: const Color(
+                                                    0xFF0B4DB8,
                                                   ),
+                                                  strokeWidth: 13.0,
+                                                  strokeCap: StrokeCap.round,
+                                                  strokeJoin: StrokeJoin.round,
                                                 ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    );
-                                  }
-                                }),
-                              ],
-
-                              // Start Location Pin (Draggable A — hidden while actively driving)
-                              if (!_isNavigating &&
-                                  (_customOrigin != null ||
-                                      _destination != null))
-                                _buildDraggableEndpointPin(
-                                  point:
-                                      _customOrigin ??
-                                      _currentPosition ??
-                                      _bulacanCenter,
-                                  kind: 1,
-                                  color: const Color(0xFF0284C7),
-                                ),
-
-                              // Destination Location Pin (Draggable B — hidden while driving like Google Maps hideDestinationPins)
-                              if (!_isNavigating && _destination != null)
-                                _buildDraggableEndpointPin(
-                                  point: _destination!,
-                                  kind: 2,
-                                  color: const Color(0xFFFB7185),
-                                ),
-
-                              // Active Selected Turn-by-Turn Maneuver Waypoint Dot (Translucent Halo + High-Visibility Core Dot)
-                              if (_selectedStepIndex != null &&
-                                  _routeSteps.isNotEmpty &&
-                                  _selectedStepIndex! < _routeSteps.length)
-                                Marker(
-                                  key: ValueKey(
-                                    'active_step_marker_$_selectedStepIndex',
-                                  ),
-                                  point:
-                                      _routeSteps[_selectedStepIndex!].location,
-                                  width: 36,
-                                  height: 36,
-                                  child: Center(
-                                    child: Stack(
-                                      alignment: Alignment.center,
-                                      children: [
-                                        // Translucent Glow Ring (Keeps roads & map clearly visible)
-                                        Container(
-                                          width: 32,
-                                          height: 32,
-                                          decoration: BoxDecoration(
-                                            color: const Color(
-                                              0xFF2563EB,
-                                            ).withValues(alpha: 0.25),
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                        // Crisp Core Waypoint Dot with White Rim
-                                        Container(
-                                          width: 15,
-                                          height: 15,
-                                          decoration: BoxDecoration(
-                                            color: const Color(0xFF2563EB),
-                                            shape: BoxShape.circle,
-                                            border: Border.all(
-                                              color: Colors.white,
-                                              width: 2.5,
-                                            ),
-                                            boxShadow: const [
-                                              BoxShadow(
-                                                color: Colors.black38,
-                                                blurRadius: 4,
-                                                offset: Offset(0, 1.5),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-
-                              // Google Maps Style Floating Route Duration & Pothole Callout Badges
-                              if (_alternativeRoutes.length > 1) ...[
-                                for (
-                                  int rIdx = 0;
-                                  rIdx < _alternativeRoutes.length;
-                                  rIdx++
-                                )
-                                  if (_alternativeRoutes[rIdx].length > 2)
-                                    Marker(
-                                      key: ValueKey('route_eta_badge_$rIdx'),
-                                      point:
-                                          _alternativeRoutes[rIdx][_alternativeRoutes[rIdx]
-                                                  .length ~/
-                                              2],
-                                      width: 158,
-                                      height: 40,
-                                      child: GestureDetector(
-                                        onTap: () {
-                                          HapticFeedback.selectionClick();
-                                          _selectActiveRoute(rIdx);
-                                        },
-                                        child: Center(
-                                          child: AnimatedContainer(
-                                            duration: const Duration(
-                                              milliseconds: 200,
-                                            ),
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 9,
-                                              vertical: 5,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: rIdx == _selectedRouteIndex
-                                                  ? AppDesign.brand
-                                                  : AppDesign.surface(isDark),
-                                              borderRadius:
-                                                  BorderRadius.circular(14),
-                                              border: Border.all(
-                                                color:
-                                                    rIdx == _selectedRouteIndex
-                                                    ? Colors.white
-                                                    : AppDesign.borderStrong(
-                                                        isDark,
-                                                      ),
-                                                width:
-                                                    rIdx == _selectedRouteIndex
-                                                    ? 1.8
-                                                    : 1.2,
-                                              ),
-                                              boxShadow: [
-                                                BoxShadow(
-                                                  color:
-                                                      rIdx ==
-                                                          _selectedRouteIndex
-                                                      ? AppDesign.brand
-                                                            .withValues(
-                                                              alpha: 0.40,
-                                                            )
-                                                      : Colors.black.withValues(
-                                                          alpha: isDark
-                                                              ? 0.45
-                                                              : 0.18,
-                                                        ),
-                                                  blurRadius: 8,
-                                                  offset: const Offset(0, 2),
+                                                Polyline(
+                                                  points: displayRoute,
+                                                  color: const Color(
+                                                    0xFF00B8FF,
+                                                  ),
+                                                  strokeWidth: 8.0,
+                                                  strokeCap: StrokeCap.round,
+                                                  strokeJoin: StrokeJoin.round,
                                                 ),
                                               ],
                                             ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              mainAxisAlignment:
-                                                  MainAxisAlignment.center,
-                                              children: [
-                                                Icon(
-                                                  _travelMode ==
-                                                          OsrmTravelMode.bike
-                                                      ? Icons
-                                                            .two_wheeler_rounded
-                                                      : (_travelMode ==
-                                                                OsrmTravelMode
-                                                                    .foot
-                                                            ? Icons
-                                                                  .directions_walk_rounded
-                                                            : Icons
-                                                                  .directions_car_rounded),
-                                                  size: 13,
-                                                  color:
-                                                      rIdx ==
-                                                          _selectedRouteIndex
-                                                      ? Colors.white
-                                                      : AppDesign.textSecondary(
-                                                          isDark,
-                                                        ),
+                                            ..._buildDrivingTurnArrowOverlay(
+                                              displayRoute,
+                                            ),
+                                          ],
+                                        );
+                                      },
+                                    )
+                                  else
+                                    PolylineLayer(
+                                      polylines: [
+                                        // 1. Draw unselected alternative routes with subtle casing (hidden while dragging endpoints or in 3D driving view)
+                                        if (!_isDraggingEndpoint &&
+                                            (!_isNavigating || _isNavOverview))
+                                          for (final entry
+                                              in _alternativeRoutes
+                                                  .asMap()
+                                                  .entries
+                                                  .where(
+                                                    (e) =>
+                                                        e.key !=
+                                                        _selectedRouteIndex,
+                                                  )) ...[
+                                            Polyline(
+                                              points: entry.value,
+                                              color: isDark
+                                                  ? const Color(0xFF1E293B)
+                                                  : const Color(0xFFCBD5E1),
+                                              strokeWidth: 7.8,
+                                              strokeCap: StrokeCap.round,
+                                              strokeJoin: StrokeJoin.round,
+                                            ),
+                                            Polyline(
+                                              points: entry.value,
+                                              color: isDark
+                                                  ? const Color(0xFF64748B)
+                                                  : const Color(0xFF94A3B8),
+                                              strokeWidth: 4.8,
+                                              strokeCap: StrokeCap.round,
+                                              strokeJoin: StrokeJoin.round,
+                                            ),
+                                          ],
+                                        ..._buildEndpointConnectorPolylines(
+                                          activeRoutePolyline,
+                                        ),
+                                        // 2. Draw selected main route with high-contrast driving casing & core
+                                        Polyline(
+                                          points: activeRoutePolyline,
+                                          color: _isNavigating
+                                              ? const Color(0xFF0B4DB8)
+                                              : AppDesign.brandHover.withValues(
+                                                  alpha: 0.55,
                                                 ),
-                                                const SizedBox(width: 4),
-                                                Flexible(
-                                                  child: Text(
-                                                    rIdx <
-                                                            _routeDurations
-                                                                .length
-                                                        ? (rIdx ==
-                                                                  _selectedRouteIndex
-                                                              ? totalEtaStr
-                                                              : _formatEta(
-                                                                  _routeDurations[rIdx],
-                                                                  distanceMeters:
-                                                                      rIdx <
-                                                                          _routeDistances
-                                                                              .length
-                                                                      ? _routeDistances[rIdx]
-                                                                      : 0,
-                                                                  potholeCount:
-                                                                      rIdx <
-                                                                          _routePotholeCounts
-                                                                              .length
-                                                                      ? _routePotholeCounts[rIdx]
-                                                                      : 0,
-                                                                ))
-                                                        : 'Route ${rIdx + 1}',
-                                                    maxLines: 1,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: AppDesign.tabular(
-                                                      TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight:
-                                                            FontWeight.w800,
-                                                        color:
-                                                            rIdx ==
-                                                                _selectedRouteIndex
-                                                            ? Colors.white
-                                                            : AppDesign.textPrimary(
-                                                                isDark,
-                                                              ),
+                                          strokeWidth: _isNavigating
+                                              ? 13.0
+                                              : 11.5,
+                                          strokeCap: StrokeCap.round,
+                                          strokeJoin: StrokeJoin.round,
+                                        ),
+                                        Polyline(
+                                          points: activeRoutePolyline,
+                                          color: _isNavigating
+                                              ? const Color(0xFF00B8FF)
+                                              : AppDesign.brand,
+                                          strokeWidth: _isNavigating
+                                              ? 8.0
+                                              : 6.5,
+                                          strokeCap: StrokeCap.round,
+                                          strokeJoin: StrokeJoin.round,
+                                        ),
+                                      ],
+                                    )
+                                else if (_routePoints.isNotEmpty)
+                                  PolylineLayer(
+                                    polylines: [
+                                      ..._buildEndpointConnectorPolylines(
+                                        _routePoints,
+                                      ),
+                                      Polyline(
+                                        points: _routePoints,
+                                        color: AppDesign.accent(
+                                          isDark,
+                                        ).withValues(alpha: 0.5),
+                                        strokeWidth: 10.0,
+                                        strokeCap: StrokeCap.round,
+                                        strokeJoin: StrokeJoin.round,
+                                      ),
+                                      Polyline(
+                                        points: _routePoints,
+                                        color: AppDesign.accent(isDark),
+                                        strokeWidth: 6.0,
+                                        strokeCap: StrokeCap.round,
+                                        strokeJoin: StrokeJoin.round,
+                                      ),
+                                    ],
+                                  ),
+                                if (_selectedStepIndex != null &&
+                                    _selectedStepIndex! < _routeSteps.length &&
+                                    activeRoutePolyline.length >= 2)
+                                  ..._buildStepTurnArrowOverlay(
+                                    activeRoutePolyline,
+                                    _routeSteps[_selectedStepIndex!].location,
+                                  ),
+                                // User proximity indicator circle (smoothly follows animated puck)
+                                if (showMarkers)
+                                  ValueListenableBuilder<LatLng?>(
+                                    valueListenable:
+                                        _animatedPuckPositionNotifier,
+                                    builder: (context, puckPos, _) {
+                                      final effectivePos =
+                                          puckPos ?? _currentPosition;
+                                      if (effectivePos == null) {
+                                        return const SizedBox.shrink();
+                                      }
+                                      return CircleLayer(
+                                        circles: [
+                                          CircleMarker(
+                                            point: effectivePos,
+                                            radius:
+                                                _proximityCircleRadiusMeters,
+                                            useRadiusInMeter: true,
+                                            color: _inProximityWarning
+                                                ? Colors.red.withValues(
+                                                    alpha: 0.14,
+                                                  )
+                                                : Colors.blue.withValues(
+                                                    alpha: 0.15,
+                                                  ),
+                                            borderColor: _inProximityWarning
+                                                ? Colors.red.withValues(
+                                                    alpha: 0.9,
+                                                  )
+                                                : const Color(0xAA1E88E5),
+                                            borderStrokeWidth:
+                                                _inProximityWarning ? 2.5 : 3,
+                                          ),
+                                        ],
+                                      );
+                                    },
+                                  ),
+                                // Blue user location marker (60 FPS smooth interpolation + breathing radar halo)
+                                ValueListenableBuilder<LatLng?>(
+                                  valueListenable:
+                                      _animatedPuckPositionNotifier,
+                                  builder: (context, puckPos, _) {
+                                    final effectivePos =
+                                        puckPos ?? _currentPosition;
+                                    if (effectivePos == null) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return MarkerLayer(
+                                      markers: [
+                                        Marker(
+                                          point: effectivePos,
+                                          width: 160,
+                                          height: 160,
+                                          rotate: false,
+                                          child: RepaintBoundary(
+                                            child: ValueListenableBuilder<double?>(
+                                              valueListenable:
+                                                  _lastHeadingNotifier,
+                                              builder:
+                                                  (
+                                                    context,
+                                                    headingValue,
+                                                    child,
+                                                  ) {
+                                                    return Transform.rotate(
+                                                      alignment:
+                                                          Alignment.center,
+                                                      angle:
+                                                          (headingValue ?? 0) *
+                                                          (3.14159 / 180),
+                                                      child: child,
+                                                    );
+                                                  },
+                                              child: Stack(
+                                                alignment: Alignment.center,
+                                                children: [
+                                                  if (!_isNavigating) ...[
+                                                    // 1. Google Maps Breathing Radar Pulse Halo
+                                                    AnimatedBuilder(
+                                                      animation:
+                                                          _puckPulseController,
+                                                      builder: (context, _) {
+                                                        final t =
+                                                            _puckPulseController
+                                                                .value;
+                                                        final haloSize =
+                                                            22.0 + t * 42.0;
+                                                        final haloOpacity =
+                                                            (1.0 - t) * 0.42;
+                                                        return Container(
+                                                          width: haloSize,
+                                                          height: haloSize,
+                                                          decoration: BoxDecoration(
+                                                            shape:
+                                                                BoxShape.circle,
+                                                            color:
+                                                                const Color(
+                                                                  0xFF1A73E8,
+                                                                ).withValues(
+                                                                  alpha:
+                                                                      haloOpacity,
+                                                                ),
+                                                          ),
+                                                        );
+                                                      },
+                                                    ),
+                                                    // 2. Directional Vision Cone
+                                                    CustomPaint(
+                                                      size: const Size(
+                                                        160,
+                                                        160,
                                                       ),
+                                                      painter:
+                                                          VisionConePainter(),
+                                                    ),
+                                                  ],
+                                                  // 3. Center Puck (Google Maps 3D Vehicle/Walker Avatar when navigating, Blue Dot otherwise)
+                                                  if (_isNavigating)
+                                                    GestureDetector(
+                                                      onTap: () =>
+                                                          _showVehicleProfilePickerSheet(
+                                                            isDark,
+                                                          ),
+                                                      child:
+                                                          _buildNavigationVehiclePuck(),
+                                                    )
+                                                  else
+                                                    Container(
+                                                      width: 22,
+                                                      height: 22,
+                                                      decoration: BoxDecoration(
+                                                        shape: BoxShape.circle,
+                                                        color: Colors
+                                                            .blue
+                                                            .shade600,
+                                                        boxShadow: const [
+                                                          BoxShadow(
+                                                            color:
+                                                                Colors.black26,
+                                                            blurRadius: 10,
+                                                            spreadRadius: 2,
+                                                          ),
+                                                        ],
+                                                        border: Border.all(
+                                                          color: Colors.white,
+                                                          width: 3,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    );
+                                  },
+                                ),
+                                MarkerLayer(
+                                  rotate: true,
+                                  markers: [
+                                    if (showMarkers) ...[
+                                      ..._getVisibleClusters().map((cluster) {
+                                        if (cluster.isSingle) {
+                                          final pothole = cluster.singleItem;
+                                          final bool isSelected =
+                                              _selectedPothole != null &&
+                                              (_selectedPothole == pothole ||
+                                                  (_selectedPothole!.docId !=
+                                                          null &&
+                                                      pothole.docId != null &&
+                                                      _selectedPothole!.docId ==
+                                                          pothole.docId) ||
+                                                  (_selectedPothole!
+                                                              .location
+                                                              .latitude ==
+                                                          pothole
+                                                              .location
+                                                              .latitude &&
+                                                      _selectedPothole!
+                                                              .location
+                                                              .longitude ==
+                                                          pothole
+                                                              .location
+                                                              .longitude));
+                                          final double baseMarkerSize =
+                                              _getDynamicMarkerSize();
+                                          final double dynamicSize = isSelected
+                                              ? (baseMarkerSize * 1.35).clamp(
+                                                  24.0,
+                                                  56.0,
+                                                )
+                                              : baseMarkerSize;
+
+                                          final double hitSize = math.max(
+                                            48.0,
+                                            dynamicSize + 3,
+                                          );
+
+                                          return Marker(
+                                            key: ValueKey(
+                                              'detected_${pothole.id ?? pothole.docId ?? pothole.timestamp.millisecondsSinceEpoch}',
+                                            ),
+                                            point: pothole.location,
+                                            width: hitSize,
+                                            height: hitSize,
+                                            child: Semantics(
+                                              button: true,
+                                              label:
+                                                  '${DpwhStandards.classify(pothole.primaryDefect).name}, ${pothole.status}',
+                                              child: GestureDetector(
+                                                behavior:
+                                                    HitTestBehavior.opaque,
+                                                onTap: () {
+                                                  if (DeveloperMarkers.owns(
+                                                    pothole.docId,
+                                                  )) {
+                                                    _startMarkerPlacement(
+                                                      pothole,
+                                                    );
+                                                    return;
+                                                  }
+
+                                                  HapticFeedback.selectionClick();
+                                                  setState(() {
+                                                    _selectedPothole = pothole;
+                                                    _expandedClusterId = null;
+                                                  });
+                                                  _animatedMapMove(
+                                                    pothole.location,
+                                                    17.5,
+                                                  );
+                                                },
+                                                child: Center(
+                                                  child: _highlightRouteMarker(
+                                                    pothole,
+                                                    _buildUnifiedPotholeIcon(
+                                                      status: pothole.status,
+                                                      severity: pothole
+                                                          .overallSeverity,
+                                                      primaryDefect:
+                                                          pothole.primaryDefect,
+                                                      secondaryDefects:
+                                                          DpwhStandards.extractDetectionClassNames(
+                                                            pothole.detections,
+                                                          ),
+                                                      count:
+                                                          pothole.potholeCount,
+                                                      size: dynamicSize,
+                                                      isSelected: isSelected,
                                                     ),
                                                   ),
                                                 ),
-                                                if (rIdx <
-                                                    _routePotholeCounts
-                                                        .length) ...[
-                                                  const SizedBox(width: 5),
+                                              ),
+                                            ),
+                                          );
+                                        }
+
+                                        // Multiple distinct potholes within 10m tolerance
+                                        final bool isExpanded =
+                                            _expandedClusterId == cluster.id;
+
+                                        if (isExpanded) {
+                                          final count = cluster.items.length;
+                                          final double radius = count <= 2
+                                              ? 46.0
+                                              : (count <= 4 ? 54.0 : 64.0);
+                                          final double boxSize =
+                                              (radius + 28.0) * 2;
+
+                                          return Marker(
+                                            key: ValueKey(
+                                              'spider_${cluster.id}',
+                                            ),
+                                            point: cluster.center,
+                                            width: boxSize,
+                                            height: boxSize,
+                                            child: _buildSpiderClusterMarker(
+                                              cluster,
+                                              isDark,
+                                            ),
+                                          );
+                                        } else {
+                                          // Unexpanded 10m Cluster Marker
+                                          final double clusterDiameter =
+                                              (_getDynamicMarkerSize() + 4)
+                                                  .clamp(24.0, 36.0);
+                                          final int dominantClassId =
+                                              _dominantClusterClassId(
+                                                cluster.items,
+                                              );
+                                          final isOnRoute = cluster.items.any(
+                                            _isMarkerOnRoute,
+                                          );
+                                          return Marker(
+                                            key: ValueKey(
+                                              'cluster_${cluster.id}',
+                                            ),
+                                            point: cluster.center,
+                                            width: 44,
+                                            height: 44,
+                                            child: GestureDetector(
+                                              onTap: () {
+                                                setState(() {
+                                                  _expandedClusterId =
+                                                      cluster.id;
+                                                });
+                                                _animatedMapMove(
+                                                  cluster.center,
+                                                  _mapController.camera.zoom
+                                                      .clamp(16.0, 18.5),
+                                                );
+                                              },
+                                              child: Stack(
+                                                clipBehavior: Clip.none,
+                                                children: [
                                                   Container(
-                                                    padding:
-                                                        const EdgeInsets.symmetric(
-                                                          horizontal: 5,
-                                                          vertical: 1.5,
-                                                        ),
+                                                    width: clusterDiameter,
+                                                    height: clusterDiameter,
                                                     decoration: BoxDecoration(
+                                                      shape: BoxShape.circle,
+                                                      color: const Color(
+                                                        0xFF9333EA,
+                                                      ),
+                                                      border: Border.all(
+                                                        color: Colors.white,
+                                                        width: isOnRoute
+                                                            ? 3.5
+                                                            : 2.2,
+                                                      ),
+                                                      boxShadow: const [
+                                                        BoxShadow(
+                                                          color: Colors.black38,
+                                                          blurRadius: 6,
+                                                          offset: Offset(0, 2),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    child: Center(
+                                                      child: RoadDefectGlyph(
+                                                        classId:
+                                                            dominantClassId,
+                                                        color: Colors.white,
+                                                        size:
+                                                            (clusterDiameter *
+                                                                    0.62)
+                                                                .clamp(
+                                                                  14.0,
+                                                                  23.0,
+                                                                ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  Positioned(
+                                                    top: -2,
+                                                    right: -2,
+                                                    child: Container(
+                                                      padding:
+                                                          const EdgeInsets.symmetric(
+                                                            horizontal: 5,
+                                                            vertical: 1.5,
+                                                          ),
+                                                      decoration: BoxDecoration(
+                                                        color: const Color(
+                                                          0xFF00796B,
+                                                        ),
+                                                        borderRadius:
+                                                            BorderRadius.circular(
+                                                              10,
+                                                            ),
+                                                        border: Border.all(
+                                                          color: Colors.white,
+                                                          width: 1.2,
+                                                        ),
+                                                        boxShadow: const [
+                                                          BoxShadow(
+                                                            color:
+                                                                Colors.black26,
+                                                            blurRadius: 3,
+                                                            offset: Offset(
+                                                              0,
+                                                              1,
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                      child: Text(
+                                                        '${cluster.items.length}',
+                                                        style: const TextStyle(
+                                                          color: Colors.white,
+                                                          fontSize: 9.5,
+                                                          fontWeight:
+                                                              FontWeight.bold,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          );
+                                        }
+                                      }),
+                                    ],
+
+                                    // Start Location Pin (Draggable A — hidden while actively driving)
+                                    if (!_isNavigating &&
+                                        (_customOrigin != null ||
+                                            _destination != null))
+                                      _buildDraggableEndpointPin(
+                                        point:
+                                            _customOrigin ??
+                                            _currentPosition ??
+                                            _bulacanCenter,
+                                        kind: 1,
+                                        color: const Color(0xFF0284C7),
+                                      ),
+
+                                    // Destination Location Pin (Draggable B — hidden while driving like Google Maps hideDestinationPins)
+                                    if (!_isNavigating && _destination != null)
+                                      _buildDraggableEndpointPin(
+                                        point: _destination!,
+                                        kind: 2,
+                                        color: const Color(0xFFFB7185),
+                                      ),
+
+                                    // Active Selected Turn-by-Turn Maneuver Waypoint Dot (Translucent Halo + High-Visibility Core Dot)
+                                    if (_selectedStepIndex != null &&
+                                        _routeSteps.isNotEmpty &&
+                                        _selectedStepIndex! <
+                                            _routeSteps.length)
+                                      Marker(
+                                        key: ValueKey(
+                                          'active_step_marker_$_selectedStepIndex',
+                                        ),
+                                        point: _routeSteps[_selectedStepIndex!]
+                                            .location,
+                                        width: 36,
+                                        height: 36,
+                                        child: Center(
+                                          child: Stack(
+                                            alignment: Alignment.center,
+                                            children: [
+                                              // Translucent Glow Ring (Keeps roads & map clearly visible)
+                                              Container(
+                                                width: 32,
+                                                height: 32,
+                                                decoration: BoxDecoration(
+                                                  color: const Color(
+                                                    0xFF2563EB,
+                                                  ).withValues(alpha: 0.25),
+                                                  shape: BoxShape.circle,
+                                                ),
+                                              ),
+                                              // Crisp Core Waypoint Dot with White Rim
+                                              Container(
+                                                width: 15,
+                                                height: 15,
+                                                decoration: BoxDecoration(
+                                                  color: const Color(
+                                                    0xFF2563EB,
+                                                  ),
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: Colors.white,
+                                                    width: 2.5,
+                                                  ),
+                                                  boxShadow: const [
+                                                    BoxShadow(
+                                                      color: Colors.black38,
+                                                      blurRadius: 4,
+                                                      offset: Offset(0, 1.5),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+
+                                    // Google Maps Style Floating Route Duration & Pothole Callout Badges
+                                    if (_alternativeRoutes.length > 1) ...[
+                                      for (
+                                        int rIdx = 0;
+                                        rIdx < _alternativeRoutes.length;
+                                        rIdx++
+                                      )
+                                        if (_alternativeRoutes[rIdx].length > 2)
+                                          Marker(
+                                            key: ValueKey(
+                                              'route_eta_badge_$rIdx',
+                                            ),
+                                            point:
+                                                _alternativeRoutes[rIdx][_alternativeRoutes[rIdx]
+                                                        .length ~/
+                                                    2],
+                                            width: 158,
+                                            height: 40,
+                                            child: GestureDetector(
+                                              onTap: () {
+                                                HapticFeedback.selectionClick();
+                                                _selectActiveRoute(rIdx);
+                                              },
+                                              child: Center(
+                                                child: AnimatedContainer(
+                                                  duration: const Duration(
+                                                    milliseconds: 200,
+                                                  ),
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 9,
+                                                        vertical: 5,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color:
+                                                        rIdx ==
+                                                            _selectedRouteIndex
+                                                        ? AppDesign.brand
+                                                        : AppDesign.surface(
+                                                            isDark,
+                                                          ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          14,
+                                                        ),
+                                                    border: Border.all(
                                                       color:
                                                           rIdx ==
                                                               _selectedRouteIndex
                                                           ? Colors.white
-                                                                .withValues(
-                                                                  alpha: 0.22,
-                                                                )
-                                                          : (_routePotholeCounts[rIdx] ==
-                                                                    0
-                                                                ? AppDesign
-                                                                      .success
-                                                                      .withValues(
-                                                                        alpha:
-                                                                            0.16,
-                                                                      )
-                                                                : AppDesign
-                                                                      .warning
-                                                                      .withValues(
-                                                                        alpha:
-                                                                            0.18,
-                                                                      )),
-                                                      borderRadius:
-                                                          BorderRadius.circular(
-                                                            8,
-                                                          ),
+                                                          : AppDesign.borderStrong(
+                                                              isDark,
+                                                            ),
+                                                      width:
+                                                          rIdx ==
+                                                              _selectedRouteIndex
+                                                          ? 1.8
+                                                          : 1.2,
                                                     ),
-                                                    child: Row(
-                                                      mainAxisSize:
-                                                          MainAxisSize.min,
-                                                      children: [
-                                                        Icon(
-                                                          _routePotholeCounts[rIdx] ==
-                                                                  0
-                                                              ? Icons
-                                                                    .verified_user_rounded
-                                                              : Icons
-                                                                    .warning_amber_rounded,
-                                                          size: 10,
-                                                          color:
-                                                              rIdx ==
-                                                                  _selectedRouteIndex
-                                                              ? Colors.white
-                                                              : (_routePotholeCounts[rIdx] ==
-                                                                        0
-                                                                    ? (isDark
-                                                                          ? const Color(
-                                                                              0xFF34D399,
-                                                                            )
-                                                                          : const Color(
-                                                                              0xFF047857,
-                                                                            ))
-                                                                    : (isDark
-                                                                          ? const Color(
-                                                                              0xFFFBBF24,
-                                                                            )
-                                                                          : const Color(
-                                                                              0xFFB45309,
-                                                                            ))),
+                                                    boxShadow: [
+                                                      BoxShadow(
+                                                        color:
+                                                            rIdx ==
+                                                                _selectedRouteIndex
+                                                            ? AppDesign.brand
+                                                                  .withValues(
+                                                                    alpha: 0.40,
+                                                                  )
+                                                            : Colors.black
+                                                                  .withValues(
+                                                                    alpha:
+                                                                        isDark
+                                                                        ? 0.45
+                                                                        : 0.18,
+                                                                  ),
+                                                        blurRadius: 8,
+                                                        offset: const Offset(
+                                                          0,
+                                                          2,
                                                         ),
-                                                        const SizedBox(
-                                                          width: 2,
-                                                        ),
-                                                        Text(
-                                                          '${_routePotholeCounts[rIdx]}',
+                                                      ),
+                                                    ],
+                                                  ),
+                                                  child: Row(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    mainAxisAlignment:
+                                                        MainAxisAlignment
+                                                            .center,
+                                                    children: [
+                                                      Icon(
+                                                        _travelMode ==
+                                                                OsrmTravelMode
+                                                                    .bike
+                                                            ? Icons
+                                                                  .two_wheeler_rounded
+                                                            : (_travelMode ==
+                                                                      OsrmTravelMode
+                                                                          .foot
+                                                                  ? Icons
+                                                                        .directions_walk_rounded
+                                                                  : Icons
+                                                                        .directions_car_rounded),
+                                                        size: 13,
+                                                        color:
+                                                            rIdx ==
+                                                                _selectedRouteIndex
+                                                            ? Colors.white
+                                                            : AppDesign.textSecondary(
+                                                                isDark,
+                                                              ),
+                                                      ),
+                                                      const SizedBox(width: 4),
+                                                      Flexible(
+                                                        child: Text(
+                                                          rIdx <
+                                                                  _routeDurations
+                                                                      .length
+                                                              ? (rIdx ==
+                                                                        _selectedRouteIndex
+                                                                    ? totalEtaStr
+                                                                    : _formatEta(
+                                                                        _routeDurations[rIdx],
+                                                                        distanceMeters:
+                                                                            rIdx <
+                                                                                _routeDistances.length
+                                                                            ? _routeDistances[rIdx]
+                                                                            : 0,
+                                                                        potholeCount:
+                                                                            rIdx <
+                                                                                _routePotholeCounts.length
+                                                                            ? _routePotholeCounts[rIdx]
+                                                                            : 0,
+                                                                      ))
+                                                              : 'Route ${rIdx + 1}',
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
                                                           style: AppDesign.tabular(
                                                             TextStyle(
-                                                              fontSize: 10,
+                                                              fontSize: 11.5,
                                                               fontWeight:
                                                                   FontWeight
                                                                       .w800,
@@ -9868,64 +9670,159 @@ class MapScreenState extends State<MapScreen>
                                                                   rIdx ==
                                                                       _selectedRouteIndex
                                                                   ? Colors.white
-                                                                  : (_routePotholeCounts[rIdx] ==
-                                                                            0
-                                                                        ? (isDark
-                                                                              ? const Color(
-                                                                                  0xFF34D399,
-                                                                                )
-                                                                              : const Color(
-                                                                                  0xFF047857,
-                                                                                ))
-                                                                        : (isDark
-                                                                              ? const Color(
-                                                                                  0xFFFBBF24,
-                                                                                )
-                                                                              : const Color(0xFFB45309))),
+                                                                  : AppDesign.textPrimary(
+                                                                      isDark,
+                                                                    ),
                                                             ),
                                                           ),
                                                         ),
+                                                      ),
+                                                      if (rIdx <
+                                                          _routePotholeCounts
+                                                              .length) ...[
+                                                        const SizedBox(
+                                                          width: 5,
+                                                        ),
+                                                        Container(
+                                                          padding:
+                                                              const EdgeInsets.symmetric(
+                                                                horizontal: 5,
+                                                                vertical: 1.5,
+                                                              ),
+                                                          decoration: BoxDecoration(
+                                                            color:
+                                                                rIdx ==
+                                                                    _selectedRouteIndex
+                                                                ? Colors.white
+                                                                      .withValues(
+                                                                        alpha:
+                                                                            0.22,
+                                                                      )
+                                                                : (_routePotholeCounts[rIdx] ==
+                                                                          0
+                                                                      ? AppDesign
+                                                                            .success
+                                                                            .withValues(
+                                                                              alpha: 0.16,
+                                                                            )
+                                                                      : AppDesign
+                                                                            .warning
+                                                                            .withValues(
+                                                                              alpha: 0.18,
+                                                                            )),
+                                                            borderRadius:
+                                                                BorderRadius.circular(
+                                                                  8,
+                                                                ),
+                                                          ),
+                                                          child: Row(
+                                                            mainAxisSize:
+                                                                MainAxisSize
+                                                                    .min,
+                                                            children: [
+                                                              Icon(
+                                                                _routePotholeCounts[rIdx] ==
+                                                                        0
+                                                                    ? Icons
+                                                                          .verified_user_rounded
+                                                                    : Icons
+                                                                          .warning_amber_rounded,
+                                                                size: 10,
+                                                                color:
+                                                                    rIdx ==
+                                                                        _selectedRouteIndex
+                                                                    ? Colors
+                                                                          .white
+                                                                    : (_routePotholeCounts[rIdx] ==
+                                                                              0
+                                                                          ? (isDark
+                                                                                ? const Color(
+                                                                                    0xFF34D399,
+                                                                                  )
+                                                                                : const Color(
+                                                                                    0xFF047857,
+                                                                                  ))
+                                                                          : (isDark
+                                                                                ? const Color(
+                                                                                    0xFFFBBF24,
+                                                                                  )
+                                                                                : const Color(0xFFB45309))),
+                                                              ),
+                                                              const SizedBox(
+                                                                width: 2,
+                                                              ),
+                                                              Text(
+                                                                '${_routePotholeCounts[rIdx]}',
+                                                                style: AppDesign.tabular(
+                                                                  TextStyle(
+                                                                    fontSize:
+                                                                        10,
+                                                                    fontWeight:
+                                                                        FontWeight
+                                                                            .w800,
+                                                                    color:
+                                                                        rIdx ==
+                                                                            _selectedRouteIndex
+                                                                        ? Colors
+                                                                              .white
+                                                                        : (_routePotholeCounts[rIdx] ==
+                                                                                  0
+                                                                              ? (isDark
+                                                                                    ? const Color(
+                                                                                        0xFF34D399,
+                                                                                      )
+                                                                                    : const Color(
+                                                                                        0xFF047857,
+                                                                                      ))
+                                                                              : (isDark
+                                                                                    ? const Color(
+                                                                                        0xFFFBBF24,
+                                                                                      )
+                                                                                    : const Color(0xFFB45309))),
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                        ),
                                                       ],
-                                                    ),
+                                                    ],
                                                   ),
-                                                ],
-                                              ],
+                                                ),
+                                              ),
                                             ),
+                                          ),
+                                    ],
+
+                                    if (_isEditingDevLocation &&
+                                        _pendingDevLocation != null)
+                                      Marker(
+                                        key: const ValueKey(
+                                          'pending_dev_location_marker',
+                                        ),
+                                        point: _pendingDevLocation!,
+                                        width: 40,
+                                        height: 40,
+                                        child: Container(
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF3C78D8),
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: Colors.white,
+                                              width: 2,
+                                            ),
+                                          ),
+                                          child: const Icon(
+                                            Icons.person_pin_circle_rounded,
+                                            color: Colors.white,
+                                            size: 22,
                                           ),
                                         ),
                                       ),
-                                    ),
-                              ],
-
-                              if (_isEditingDevLocation &&
-                                  _pendingDevLocation != null)
-                                Marker(
-                                  key: const ValueKey(
-                                    'pending_dev_location_marker',
-                                  ),
-                                  point: _pendingDevLocation!,
-                                  width: 40,
-                                  height: 40,
-                                  child: Container(
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF3C78D8),
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: Colors.white,
-                                        width: 2,
-                                      ),
-                                    ),
-                                    child: const Icon(
-                                      Icons.person_pin_circle_rounded,
-                                      color: Colors.white,
-                                      size: 22,
-                                    ),
-                                  ),
+                                  ],
                                 ),
-                            ],
-                          ),
-                        ],
-                      ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -10010,7 +9907,15 @@ class MapScreenState extends State<MapScreen>
 
                               // 1. Offline, active filter, empty result & GPS status chips
                               if (!_isNavigating && _routePoints.isEmpty)
-                                _buildMapStatusChips(isDark, showMarkers),
+                                _buildMapStatusChips(isDark, showMarkers)
+                              else if (!_useMockLocation &&
+                                  !_isSimulatingRoute &&
+                                  !_isLocationDisabled &&
+                                  !_isPermissionDenied)
+                                GpsIndicator(
+                                  monitor: _gpsAccuracy,
+                                  warningsOnly: true,
+                                ),
 
                               // 2. Natural Upper-Side Pothole Countdown Notification & Proactive Detour Cue
                               if (!isLandscape &&
@@ -10181,7 +10086,8 @@ class MapScreenState extends State<MapScreen>
                       !_isSearchPageActive) ...[
                     Positioned(
                       right: 16 + rightSafe,
-                      bottom: (isLandscape
+                      bottom:
+                          (isLandscape
                               ? (_isRouteSheetExpanded ? 196.0 : 88.0)
                               : (_isRouteSheetExpanded ? 290.0 : 112.0)) +
                           bottomInset,
@@ -10215,7 +10121,8 @@ class MapScreenState extends State<MapScreen>
                       Positioned(
                         left: 84,
                         right: 84,
-                        bottom: (_isRouteSheetExpanded ? 290.0 : 120.0) +
+                        bottom:
+                            (_isRouteSheetExpanded ? 290.0 : 120.0) +
                             bottomInset,
                         child: IgnorePointer(
                           child: Center(
@@ -10253,8 +10160,7 @@ class MapScreenState extends State<MapScreen>
                           ),
                         ),
                       ),
-                  ] else if (!_isChoosingLocationOnMap &&
-                      !_isSearchPageActive)
+                  ] else if (!_isChoosingLocationOnMap && !_isSearchPageActive)
                     Positioned(
                       right: 14 + rightSafe,
                       bottom: isLandscape
@@ -10279,574 +10185,384 @@ class MapScreenState extends State<MapScreen>
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
-                          // Route Switcher / Cycle Controller
-                          if (_alternativeRoutes.length > 1) ...[
-                            Container(
-                              height: 48,
-                              decoration: BoxDecoration(
-                                color: AppDesign.accent(isDark),
-                                borderRadius: BorderRadius.circular(24),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: AppDesign.accent(
-                                      isDark,
-                                    ).withValues(alpha: 0.35),
-                                    blurRadius: 8,
-                                    offset: const Offset(0, 3),
+                              // Route Switcher / Cycle Controller
+                              if (_alternativeRoutes.length > 1) ...[
+                                Container(
+                                  height: 48,
+                                  decoration: BoxDecoration(
+                                    color: AppDesign.accent(isDark),
+                                    borderRadius: BorderRadius.circular(24),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: AppDesign.accent(
+                                          isDark,
+                                        ).withValues(alpha: 0.35),
+                                        blurRadius: 8,
+                                        offset: const Offset(0, 3),
+                                      ),
+                                    ],
                                   ),
-                                ],
-                              ),
-                              child: Material(
-                                color: Colors.transparent,
-                                child: InkWell(
-                                  onTap: _cycleRoutes,
-                                  borderRadius: BorderRadius.circular(20),
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          _travelMode == OsrmTravelMode.bike
-                                              ? Icons.two_wheeler_rounded
-                                              : Icons.alt_route_rounded,
-                                          color: Colors.white,
-                                          size: 19,
+                                  child: Material(
+                                    color: Colors.transparent,
+                                    child: InkWell(
+                                      onTap: _cycleRoutes,
+                                      borderRadius: BorderRadius.circular(20),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
                                         ),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          _travelMode == OsrmTravelMode.bike
-                                              ? 'Moto Route ${_selectedRouteIndex + 1}/${_alternativeRoutes.length}'
-                                              : 'Route ${_selectedRouteIndex + 1}/${_alternativeRoutes.length}',
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                        if (_potholesOnRoute.isNotEmpty) ...[
-                                          const SizedBox(width: 6),
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 6,
-                                              vertical: 2,
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              _travelMode == OsrmTravelMode.bike
+                                                  ? Icons.two_wheeler_rounded
+                                                  : Icons.alt_route_rounded,
+                                              color: Colors.white,
+                                              size: 19,
                                             ),
-                                            decoration: BoxDecoration(
-                                              color: Colors.white.withValues(
-                                                alpha: 0.25,
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              _travelMode == OsrmTravelMode.bike
+                                                  ? 'Moto Route ${_selectedRouteIndex + 1}/${_alternativeRoutes.length}'
+                                                  : 'Route ${_selectedRouteIndex + 1}/${_alternativeRoutes.length}',
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.bold,
                                               ),
-                                              borderRadius:
-                                                  BorderRadius.circular(10),
                                             ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                const Icon(
-                                                  Icons.warning_amber_rounded,
-                                                  size: 12,
-                                                  color: Colors.white,
+                                            if (_potholesOnRoute
+                                                .isNotEmpty) ...[
+                                              const SizedBox(width: 6),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 6,
+                                                      vertical: 2,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.white
+                                                      .withValues(alpha: 0.25),
+                                                  borderRadius:
+                                                      BorderRadius.circular(10),
                                                 ),
-                                                const SizedBox(width: 3),
-                                                Text(
-                                                  '${_potholesOnRoute.length}',
-                                                  style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.bold,
-                                                  ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    const Icon(
+                                                      Icons
+                                                          .warning_amber_rounded,
+                                                      size: 12,
+                                                      color: Colors.white,
+                                                    ),
+                                                    const SizedBox(width: 3),
+                                                    Text(
+                                                      '${_potholesOnRoute.length}',
+                                                      style: const TextStyle(
+                                                        color: Colors.white,
+                                                        fontSize: 11,
+                                                        fontWeight:
+                                                            FontWeight.bold,
+                                                      ),
+                                                    ),
+                                                  ],
                                                 ),
-                                              ],
-                                            ),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                              ],
+
+                              // ── DEVELOPER MOCK CONTROLS (Right Side) ──
+                              if (AppSettings
+                                      .instance
+                                      .devMockModeNotifier
+                                      .value ||
+                                  AppSettings
+                                      .instance
+                                      .manualPotholePlacementNotifier
+                                      .value ||
+                                  AppSettings
+                                      .instance
+                                      .devEditLocationNotifier
+                                      .value ||
+                                  AppSettings
+                                      .instance
+                                      .mobileDevMockLocationEnabled) ...[
+                                // 1. Custom Marker Placement Button
+                                Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: _isPlacingMarker
+                                        ? const Color(0xFFF59E0B)
+                                        : AppDesign.surface(isDark),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: _isPlacingMarker
+                                          ? const Color(0xFFF59E0B)
+                                          : AppDesign.border(isDark),
+                                      width: _isPlacingMarker ? 1.8 : 1.0,
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withValues(
+                                          alpha: isDark ? 0.35 : 0.15,
+                                        ),
+                                        blurRadius: 6,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
+                                  child: IconButton(
+                                    padding: EdgeInsets.zero,
+                                    icon: Icon(
+                                      _isPlacingMarker
+                                          ? Icons.close_rounded
+                                          : Icons.add_location_alt_rounded,
+                                      color: _isPlacingMarker
+                                          ? Colors.white
+                                          : const Color(0xFFF59E0B),
+                                      size: 20,
+                                    ),
+                                    onPressed: _isPlacingMarker
+                                        ? _cancelMarkerPlacement
+                                        : _startMarkerPlacement,
+                                    tooltip: 'Custom markers (local)',
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+
+                                // 2. Custom Location / Mock GPS Button
+                                Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: _isEditingDevLocation
+                                        ? const Color(0xFF3C78D8)
+                                        : (_useMockLocation
+                                              ? const Color(
+                                                  0xFF3C78D8,
+                                                ).withValues(alpha: 0.18)
+                                              : AppDesign.surface(isDark)),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color:
+                                          _isEditingDevLocation ||
+                                              _useMockLocation
+                                          ? const Color(0xFF3C78D8)
+                                          : AppDesign.border(isDark),
+                                      width: _isEditingDevLocation ? 1.8 : 1.0,
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withValues(
+                                          alpha: isDark ? 0.35 : 0.15,
+                                        ),
+                                        blurRadius: 6,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
+                                  child: IconButton(
+                                    padding: EdgeInsets.zero,
+                                    icon: Icon(
+                                      _isEditingDevLocation
+                                          ? Icons.close_rounded
+                                          : Icons.edit_location_alt_rounded,
+                                      color: _isEditingDevLocation
+                                          ? Colors.white
+                                          : const Color(0xFF3C78D8),
+                                      size: 20,
+                                    ),
+                                    onPressed: _isEditingDevLocation
+                                        ? _cancelDevLocationEdit
+                                        : _startDevLocationEdit,
+                                    tooltip: _isEditingDevLocation
+                                        ? 'Cancel Custom Location'
+                                        : 'Set Custom GPS Location',
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+
+                                // 3. Reset Real GPS Button (Visible when Mock GPS is active)
+                                if (_useMockLocation) ...[
+                                  Container(
+                                    width: 40,
+                                    height: 40,
+                                    decoration: BoxDecoration(
+                                      color: AppDesign.surface(isDark),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: const Color(0xFF10B981),
+                                        width: 1.5,
+                                      ),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black.withValues(
+                                            alpha: isDark ? 0.35 : 0.15,
                                           ),
-                                        ],
+                                          blurRadius: 6,
+                                          offset: const Offset(0, 2),
+                                        ),
                                       ],
                                     ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                          ],
-
-                          // ── DEVELOPER MOCK CONTROLS (Right Side) ──
-                          if (AppSettings.instance.devMockModeNotifier.value ||
-                              AppSettings
-                                  .instance
-                                  .manualPotholePlacementNotifier
-                                  .value ||
-                              AppSettings
-                                  .instance
-                                  .devEditLocationNotifier
-                                  .value ||
-                              AppSettings
-                                  .instance
-                                  .mobileDevMockLocationEnabled) ...[
-                            // 1. Custom Marker Placement Button
-                            Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: _isPlacingMarker
-                                    ? const Color(0xFFF59E0B)
-                                    : AppDesign.surface(isDark),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: _isPlacingMarker
-                                      ? const Color(0xFFF59E0B)
-                                      : AppDesign.border(isDark),
-                                  width: _isPlacingMarker ? 1.8 : 1.0,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(
-                                      alpha: isDark ? 0.35 : 0.15,
-                                    ),
-                                    blurRadius: 6,
-                                    offset: const Offset(0, 2),
-                                  ),
-                                ],
-                              ),
-                              child: IconButton(
-                                padding: EdgeInsets.zero,
-                                icon: Icon(
-                                  _isPlacingMarker
-                                      ? Icons.close_rounded
-                                      : Icons.add_location_alt_rounded,
-                                  color: _isPlacingMarker
-                                      ? Colors.white
-                                      : const Color(0xFFF59E0B),
-                                  size: 20,
-                                ),
-                                onPressed: _isPlacingMarker
-                                    ? _cancelMarkerPlacement
-                                    : _startMarkerPlacement,
-                                tooltip: 'Custom markers (local)',
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-
-                            // 2. Custom Location / Mock GPS Button
-                            Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: _isEditingDevLocation
-                                    ? const Color(0xFF3C78D8)
-                                    : (_useMockLocation
-                                          ? const Color(
-                                              0xFF3C78D8,
-                                            ).withValues(alpha: 0.18)
-                                          : AppDesign.surface(isDark)),
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color:
-                                      _isEditingDevLocation || _useMockLocation
-                                      ? const Color(0xFF3C78D8)
-                                      : AppDesign.border(isDark),
-                                  width: _isEditingDevLocation ? 1.8 : 1.0,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: Colors.black.withValues(
-                                      alpha: isDark ? 0.35 : 0.15,
-                                    ),
-                                    blurRadius: 6,
-                                    offset: const Offset(0, 2),
-                                  ),
-                                ],
-                              ),
-                              child: IconButton(
-                                padding: EdgeInsets.zero,
-                                icon: Icon(
-                                  _isEditingDevLocation
-                                      ? Icons.close_rounded
-                                      : Icons.edit_location_alt_rounded,
-                                  color: _isEditingDevLocation
-                                      ? Colors.white
-                                      : const Color(0xFF3C78D8),
-                                  size: 20,
-                                ),
-                                onPressed: _isEditingDevLocation
-                                    ? _cancelDevLocationEdit
-                                    : _startDevLocationEdit,
-                                tooltip: _isEditingDevLocation
-                                    ? 'Cancel Custom Location'
-                                    : 'Set Custom GPS Location',
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-
-                            // 3. Reset Real GPS Button (Visible when Mock GPS is active)
-                            if (_useMockLocation) ...[
-                              Container(
-                                width: 40,
-                                height: 40,
-                                decoration: BoxDecoration(
-                                  color: AppDesign.surface(isDark),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: const Color(0xFF10B981),
-                                    width: 1.5,
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.black.withValues(
-                                        alpha: isDark ? 0.35 : 0.15,
+                                    child: IconButton(
+                                      padding: EdgeInsets.zero,
+                                      icon: const Icon(
+                                        Icons.gps_fixed_rounded,
+                                        color: Color(0xFF10B981),
+                                        size: 20,
                                       ),
-                                      blurRadius: 6,
-                                      offset: const Offset(0, 2),
-                                    ),
-                                  ],
-                                ),
-                                child: IconButton(
-                                  padding: EdgeInsets.zero,
-                                  icon: const Icon(
-                                    Icons.gps_fixed_rounded,
-                                    color: Color(0xFF10B981),
-                                    size: 20,
-                                  ),
-                                  onPressed: _resetToRealLocation,
-                                  tooltip: 'Reset to Real GPS Location',
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                            ],
-                          ],
-
-                          // 0. Standalone Floating Directions Action Button (Only when route is not active)
-                          if (_routePoints.isEmpty) ...[
-                            MobileTouchIconButton(
-                              key: _directionsGuideKey,
-                              icon: Icons.directions_rounded,
-                              tooltip: 'Plan Point A to Point B Route',
-                              backgroundColor: AppDesign.accent(isDark),
-                              foregroundColor: Colors.white,
-                              borderColor: Colors.transparent,
-                              onPressed: () {
-                                setState(() {
-                                  _isSearchPageActive = true;
-                                  _isRoutePlanningMode = true;
-                                  _isEditingOrigin = false;
-                                  _suggestions = [];
-                                });
-                                _destinationFocusNode.requestFocus();
-                              },
-                            ),
-                            const SizedBox(height: 8),
-                          ],
-
-                          // 1. Navigation / Compass Mode Toggle
-                          MobileTouchIconButton(
-                            targetKey: _compassGuideKey,
-                            icon: _followMode == FollowMode.compass
-                                ? Icons.explore_rounded
-                                : Icons.navigation_rounded,
-                            tooltip: _currentMapRotation.abs() > 1.0
-                                ? 'Reset North'
-                                : 'Toggle Compass / Follow Mode',
-                            foregroundColor: _followMode == FollowMode.compass
-                                ? AppDesign.accent(isDark)
-                                : (_currentMapRotation.abs() > 1.0
-                                      ? const Color(0xFFEA4335)
-                                      : AppDesign.textSecondary(isDark)),
-                            onPressed: () {
-                              if (_currentMapRotation.abs() > 1.0 &&
-                                  _followMode != FollowMode.compass) {
-                                try {
-                                  _mapController.rotate(0);
-                                } catch (_) {}
-                                setState(() => _currentMapRotation = 0.0);
-                              } else {
-                                _toggleFollowMode();
-                              }
-                            },
-                          ),
-
-                          if (_isNavigating) ...[
-                            const SizedBox(height: 8),
-                            MobileTouchIconButton(
-                              icon: AppSettings.instance.mobileVoiceAlertsEnabled
-                                  ? Icons.volume_up_rounded
-                                  : Icons.volume_off_rounded,
-                              tooltip:
-                                  AppSettings.instance.mobileVoiceAlertsEnabled
-                                  ? 'Mute voice alerts'
-                                  : 'Unmute voice alerts',
-                              foregroundColor:
-                                  AppSettings.instance.mobileVoiceAlertsEnabled
-                                  ? AppDesign.textPrimary(isDark)
-                                  : const Color(0xFFFCA5A5),
-                              onPressed: () {
-                                final wasEnabled = AppSettings
-                                    .instance
-                                    .mobileVoiceAlertsEnabled;
-                                setState(() {
-                                  AppSettings
-                                          .instance
-                                          .mobileVoiceAlertsEnabled =
-                                      !wasEnabled;
-                                });
-                                if (wasEnabled && !kIsWeb) {
-                                  try {
-                                    _tts.stop();
-                                  } catch (_) {}
-                                }
-                              },
-                            ),
-                            const SizedBox(height: 8),
-                            MobileTouchIconButton(
-                              icon: _travelMode == OsrmTravelMode.car
-                                  ? Icons.directions_car_rounded
-                                  : _travelMode == OsrmTravelMode.bike
-                                  ? Icons.two_wheeler_rounded
-                                  : Icons.directions_walk_rounded,
-                              tooltip: 'Vehicle Profile (Car / Motorcycle / Walk)',
-                              foregroundColor: AppDesign.accent(isDark),
-                              onPressed: () =>
-                                  _showVehicleProfilePickerSheet(isDark),
-                            ),
-                            const SizedBox(height: 8),
-                            MobileTouchIconButton(
-                              icon: _isNavOverview
-                                  ? Icons.navigation_rounded
-                                  : Icons.alt_route_rounded,
-                              tooltip: _isNavOverview
-                                  ? 'Resume 3D Driving View'
-                                  : 'Route Overview',
-                              foregroundColor: _isNavOverview
-                                  ? AppDesign.accent(isDark)
-                                  : AppDesign.textPrimary(isDark),
-                              onPressed: () {
-                                setState(() {
-                                  _isNavOverview = !_isNavOverview;
-                                  if (!_isNavOverview) {
-                                    _followMode = FollowMode.compass;
-                                  }
-                                });
-                                if (_isNavOverview && _routePoints.isNotEmpty) {
-                                  try {
-                                    _mapController.rotate(0);
-                                  } catch (_) {}
-                                  _fitCameraToRoute(_routePoints);
-                                } else if (_currentPosition != null) {
-                                  if (_lastHeadingNotifier.value != null) {
-                                    try {
-                                      _mapController.rotate(
-                                        (360.0 - _lastHeadingNotifier.value!) %
-                                            360.0,
-                                      );
-                                    } catch (_) {}
-                                  }
-                                  _animatedMapMoveToVisible(
-                                    _currentPosition!,
-                                    17.5,
-                                    isExpandedSheet: false,
-                                  );
-                                }
-                              },
-                            ),
-                          ],
-
-                          const SizedBox(height: 8),
-
-                          if (_shouldUseVectorMap) ...[
-                            ValueListenableBuilder<({double bearing, double pitch})>(
-                              valueListenable: _mlCameraTelemetry,
-                              builder: (context, cam, _) {
-                                final b = ((cam.bearing % 360) + 360) % 360;
-                                final p = cam.pitch;
-                                return Container(
-                                  margin: const EdgeInsets.only(bottom: 8),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: AppDesign.surface(isDark),
-                                    borderRadius: BorderRadius.circular(14),
-                                    border: Border.all(
-                                      color: AppDesign.border(isDark),
-                                      width: 1.1,
+                                      onPressed: _resetToRealLocation,
+                                      tooltip: 'Reset to Real GPS Location',
                                     ),
                                   ),
-                                  child: Text(
-                                    '${b.round()}° · ${p.round()}°',
-                                    style: AppDesign.tabular(
-                                      TextStyle(
-                                        color: AppDesign.textPrimary(isDark),
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                            MobileTouchIconButton(
-                              icon: AppSettings
-                                      .instance
-                                      .map3dTiltEnabledNotifier
-                                      .value
-                                  ? Icons.view_in_ar_rounded
-                                  : Icons.map_outlined,
-                              tooltip: AppSettings
-                                      .instance
-                                      .map3dTiltEnabledNotifier
-                                      .value
-                                  ? 'Switch to 2D Top-Down'
-                                  : 'Switch to 3D Tilt (50°)',
-                              foregroundColor: AppSettings
-                                      .instance
-                                      .map3dTiltEnabledNotifier
-                                      .value
-                                  ? AppDesign.accent(isDark)
-                                  : AppDesign.textPrimary(isDark),
-                              onPressed: () => unawaited(_toggle3dPitch()),
-                            ),
-                            const SizedBox(height: 8),
-                          ],
-
-                          // 2. Zoom Controls Connected Vertical Pill (>= 48dp each)
-                          Container(
-                            width: 48,
-                            decoration: BoxDecoration(
-                              color: AppDesign.surface(isDark),
-                              borderRadius: BorderRadius.circular(24),
-                              border: Border.all(
-                                color: AppDesign.border(isDark),
-                                width: 1.2,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(
-                                    alpha: isDark ? 0.35 : 0.14,
-                                  ),
-                                  blurRadius: 8,
-                                  offset: const Offset(0, 2),
-                                ),
+                                  const SizedBox(height: 6),
+                                ],
                               ],
-                            ),
-                            child: Column(
-                              children: [
-                                IconButton(
-                                  key: _zoomGuideKey,
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 48,
-                                    minHeight: 48,
-                                  ),
-                                  icon: Icon(
-                                    Icons.add_rounded,
-                                    color: AppDesign.textPrimary(isDark),
-                                    size: 22,
-                                  ),
-                                  onPressed: () {
-                                    if (_shouldUseVectorMap &&
-                                        _mlController != null) {
-                                      final cam = _mlController!.getCamera();
-                                      _animatedMapMove(
-                                        LatLng(cam.center.lat, cam.center.lon),
-                                        cam.zoom + 1,
-                                      );
-                                      return;
-                                    }
-                                    final currentZoom =
-                                        _mapController.camera.zoom;
-                                    _animatedMapMove(
-                                      _mapController.camera.center,
-                                      currentZoom + 1,
-                                    );
-                                  },
-                                  tooltip: 'Zoom In',
-                                ),
-                                Divider(
-                                  height: 1,
-                                  color: AppDesign.border(isDark),
-                                  indent: 8,
-                                  endIndent: 8,
-                                ),
-                                IconButton(
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 48,
-                                    minHeight: 48,
-                                  ),
-                                  icon: Icon(
-                                    Icons.remove_rounded,
-                                    color: AppDesign.textPrimary(isDark),
-                                    size: 22,
-                                  ),
-                                  onPressed: () {
-                                    if (_shouldUseVectorMap &&
-                                        _mlController != null) {
-                                      final cam = _mlController!.getCamera();
-                                      _animatedMapMove(
-                                        LatLng(cam.center.lat, cam.center.lon),
-                                        cam.zoom - 1,
-                                      );
-                                      return;
-                                    }
-                                    final currentZoom =
-                                        _mapController.camera.zoom;
-                                    _animatedMapMove(
-                                      _mapController.camera.center,
-                                      currentZoom - 1,
-                                    );
-                                  },
-                                  tooltip: 'Zoom Out',
-                                ),
-                              ],
-                            ),
-                          ),
 
-                          const SizedBox(height: 8),
-
-                          // 3. Target My Location (+ Free Drive quick button beside it)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (!_isNavigating && _routePoints.isEmpty) ...[
+                              // 0. Standalone Floating Directions Action Button (Only when route is not active)
+                              if (_routePoints.isEmpty) ...[
                                 MobileTouchIconButton(
-                                  targetKey: _freeDriveGuideKey,
+                                  key: _directionsGuideKey,
+                                  icon: Icons.directions_rounded,
+                                  tooltip: 'Plan Point A to Point B Route',
+                                  backgroundColor: AppDesign.accent(isDark),
+                                  foregroundColor: Colors.white,
+                                  borderColor: Colors.transparent,
+                                  onPressed: () {
+                                    setState(() {
+                                      _isSearchPageActive = true;
+                                      _isRoutePlanningMode = true;
+                                      _isEditingOrigin = false;
+                                      _clearSuggestions();
+                                    });
+                                    _destinationFocusNode.requestFocus();
+                                  },
+                                ),
+                                const SizedBox(height: 8),
+                              ],
+
+                              // 1. Navigation / Compass Mode Toggle
+                              MobileTouchIconButton(
+                                targetKey: _compassGuideKey,
+                                icon: _followMode == FollowMode.compass
+                                    ? Icons.explore_rounded
+                                    : Icons.navigation_rounded,
+                                tooltip: _currentMapRotation.abs() > 1.0
+                                    ? 'Reset North'
+                                    : 'Toggle Compass / Follow Mode',
+                                foregroundColor:
+                                    _followMode == FollowMode.compass
+                                    ? AppDesign.accent(isDark)
+                                    : (_currentMapRotation.abs() > 1.0
+                                          ? const Color(0xFFEA4335)
+                                          : AppDesign.textSecondary(isDark)),
+                                onPressed: () {
+                                  if (_currentMapRotation.abs() > 1.0 &&
+                                      _followMode != FollowMode.compass) {
+                                    try {
+                                      _mapController.rotate(0);
+                                    } catch (_) {}
+                                    setState(() => _currentMapRotation = 0.0);
+                                  } else {
+                                    _toggleFollowMode();
+                                  }
+                                },
+                              ),
+
+                              if (_isNavigating) ...[
+                                const SizedBox(height: 8),
+                                MobileTouchIconButton(
+                                  icon:
+                                      AppSettings
+                                          .instance
+                                          .mobileVoiceAlertsEnabled
+                                      ? Icons.volume_up_rounded
+                                      : Icons.volume_off_rounded,
+                                  tooltip:
+                                      AppSettings
+                                          .instance
+                                          .mobileVoiceAlertsEnabled
+                                      ? 'Mute voice alerts'
+                                      : 'Unmute voice alerts',
+                                  foregroundColor:
+                                      AppSettings
+                                          .instance
+                                          .mobileVoiceAlertsEnabled
+                                      ? AppDesign.textPrimary(isDark)
+                                      : const Color(0xFFFCA5A5),
+                                  onPressed: () {
+                                    final wasEnabled = AppSettings
+                                        .instance
+                                        .mobileVoiceAlertsEnabled;
+                                    setState(() {
+                                      AppSettings
+                                              .instance
+                                              .mobileVoiceAlertsEnabled =
+                                          !wasEnabled;
+                                    });
+                                    if (wasEnabled && !kIsWeb) {
+                                      try {
+                                        _tts.stop();
+                                      } catch (_) {}
+                                    }
+                                  },
+                                ),
+                                const SizedBox(height: 8),
+                                MobileTouchIconButton(
                                   icon: _travelMode == OsrmTravelMode.car
                                       ? Icons.directions_car_rounded
                                       : _travelMode == OsrmTravelMode.bike
                                       ? Icons.two_wheeler_rounded
                                       : Icons.directions_walk_rounded,
-                                  tooltip: 'Start Free Drive Mode',
-                                  foregroundColor: const Color(0xFF0F766E),
-                                  onPressed: _startFreeDriveNavigation,
+                                  tooltip:
+                                      'Vehicle Profile (Car / Motorcycle / Walk)',
+                                  foregroundColor: AppDesign.accent(isDark),
+                                  onPressed: () =>
+                                      _showVehicleProfilePickerSheet(isDark),
                                 ),
-                                const SizedBox(width: 8),
-                              ],
-                              MobileTouchIconButton(
-                                targetKey:
-                                    widget.tourLocationButtonKey ??
-                                    _locationGuideKey,
-                                icon: Icons.my_location_rounded,
-                                tooltip: 'Center My Location',
-                                foregroundColor: AppDesign.accent(isDark),
-                                isLoading:
-                                    _isLoadingLocation &&
-                                    _currentPosition == null,
-                                onPressed: () {
-                                  _navAutoRecenterTimer?.cancel();
-                                  if (_currentPosition != null) {
-                                    if (_isNavigating) {
-                                      setState(() {
-                                        _isNavOverview = false;
+                                const SizedBox(height: 8),
+                                MobileTouchIconButton(
+                                  icon: _isNavOverview
+                                      ? Icons.navigation_rounded
+                                      : Icons.alt_route_rounded,
+                                  tooltip: _isNavOverview
+                                      ? 'Resume 3D Driving View'
+                                      : 'Route Overview',
+                                  foregroundColor: _isNavOverview
+                                      ? AppDesign.accent(isDark)
+                                      : AppDesign.textPrimary(isDark),
+                                  onPressed: () {
+                                    setState(() {
+                                      _isNavOverview = !_isNavOverview;
+                                      if (!_isNavOverview) {
                                         _followMode = FollowMode.compass;
-                                      });
+                                      }
+                                    });
+                                    if (_isNavOverview &&
+                                        _routePoints.isNotEmpty) {
+                                      try {
+                                        _mapController.rotate(0);
+                                      } catch (_) {}
+                                      _fitCameraToRoute(_routePoints);
+                                    } else if (_currentPosition != null) {
                                       if (_lastHeadingNotifier.value != null) {
-                                        final rot =
-                                            (360.0 -
-                                                _lastHeadingNotifier.value!) %
-                                            360.0;
-                                        _currentMapRotation = rot;
                                         try {
-                                          _mapController.rotate(rot);
+                                          _mapController.rotate(
+                                            (360.0 -
+                                                    _lastHeadingNotifier
+                                                        .value!) %
+                                                360.0,
+                                          );
                                         } catch (_) {}
                                       }
                                       _animatedMapMoveToVisible(
@@ -10854,26 +10570,167 @@ class MapScreenState extends State<MapScreen>
                                         17.5,
                                         isExpandedSheet: false,
                                       );
-                                    } else {
-                                      if (_followMode == FollowMode.none) {
-                                        setState(
-                                          () =>
-                                              _followMode = FollowMode.location,
-                                        );
-                                      }
-                                      _animatedMapMove(_currentPosition!, 16.5);
-                                      _mapController.rotate(0.0);
                                     }
-                                    _startFollowing();
-                                  } else {
-                                    _determinePosition();
-                                  }
-                                },
+                                  },
+                                ),
+                              ],
+
+                              const SizedBox(height: 8),
+
+                              // 2. Zoom Controls Connected Vertical Pill (>= 48dp each)
+                              Container(
+                                width: 48,
+                                decoration: BoxDecoration(
+                                  color: AppDesign.surface(isDark),
+                                  borderRadius: BorderRadius.circular(24),
+                                  border: Border.all(
+                                    color: AppDesign.border(isDark),
+                                    width: 1.2,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withValues(
+                                        alpha: isDark ? 0.35 : 0.14,
+                                      ),
+                                      blurRadius: 8,
+                                      offset: const Offset(0, 2),
+                                    ),
+                                  ],
+                                ),
+                                child: Column(
+                                  children: [
+                                    IconButton(
+                                      key: _zoomGuideKey,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 48,
+                                        minHeight: 48,
+                                      ),
+                                      icon: Icon(
+                                        Icons.add_rounded,
+                                        color: AppDesign.textPrimary(isDark),
+                                        size: 22,
+                                      ),
+                                      onPressed: () {
+                                        final currentZoom =
+                                            _mapController.camera.zoom;
+                                        _animatedMapMove(
+                                          _mapController.camera.center,
+                                          currentZoom + 1,
+                                        );
+                                      },
+                                      tooltip: 'Zoom In',
+                                    ),
+                                    Divider(
+                                      height: 1,
+                                      color: AppDesign.border(isDark),
+                                      indent: 8,
+                                      endIndent: 8,
+                                    ),
+                                    IconButton(
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 48,
+                                        minHeight: 48,
+                                      ),
+                                      icon: Icon(
+                                        Icons.remove_rounded,
+                                        color: AppDesign.textPrimary(isDark),
+                                        size: 22,
+                                      ),
+                                      onPressed: () {
+                                        final currentZoom =
+                                            _mapController.camera.zoom;
+                                        _animatedMapMove(
+                                          _mapController.camera.center,
+                                          currentZoom - 1,
+                                        );
+                                      },
+                                      tooltip: 'Zoom Out',
+                                    ),
+                                  ],
+                                ),
+                              ),
+
+                              const SizedBox(height: 8),
+
+                              // 3. Target My Location (+ Free Drive quick button beside it)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (!_isNavigating &&
+                                      _routePoints.isEmpty) ...[
+                                    MobileTouchIconButton(
+                                      targetKey: _freeDriveGuideKey,
+                                      icon: _travelMode == OsrmTravelMode.car
+                                          ? Icons.directions_car_rounded
+                                          : _travelMode == OsrmTravelMode.bike
+                                          ? Icons.two_wheeler_rounded
+                                          : Icons.directions_walk_rounded,
+                                      tooltip: 'Start Free Drive Mode',
+                                      foregroundColor: const Color(0xFF0F766E),
+                                      onPressed: _startFreeDriveNavigation,
+                                    ),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  MobileTouchIconButton(
+                                    targetKey:
+                                        widget.tourLocationButtonKey ??
+                                        _locationGuideKey,
+                                    icon: Icons.my_location_rounded,
+                                    tooltip: 'Center My Location',
+                                    foregroundColor: AppDesign.accent(isDark),
+                                    isLoading:
+                                        _isLoadingLocation &&
+                                        _currentPosition == null,
+                                    onPressed: () {
+                                      _navAutoRecenterTimer?.cancel();
+                                      if (_currentPosition != null) {
+                                        if (_isNavigating) {
+                                          setState(() {
+                                            _isNavOverview = false;
+                                            _followMode = FollowMode.compass;
+                                          });
+                                          if (_lastHeadingNotifier.value !=
+                                              null) {
+                                            final rot =
+                                                (360.0 -
+                                                    _lastHeadingNotifier
+                                                        .value!) %
+                                                360.0;
+                                            _currentMapRotation = rot;
+                                            try {
+                                              _mapController.rotate(rot);
+                                            } catch (_) {}
+                                          }
+                                          _animatedMapMoveToVisible(
+                                            _currentPosition!,
+                                            17.5,
+                                            isExpandedSheet: false,
+                                          );
+                                        } else {
+                                          if (_followMode == FollowMode.none) {
+                                            setState(
+                                              () => _followMode =
+                                                  FollowMode.location,
+                                            );
+                                          }
+                                          _animatedMapMove(
+                                            _currentPosition!,
+                                            16.5,
+                                          );
+                                          _mapController.rotate(0.0);
+                                        }
+                                        _startFollowing();
+                                      } else {
+                                        _determinePosition();
+                                      }
+                                    },
+                                  ),
+                                ],
                               ),
                             ],
                           ),
-                        ],
-                      ),
                         ),
                       ),
                     ),
@@ -10980,7 +10837,10 @@ class MapScreenState extends State<MapScreen>
                           maxWidth: isLandscape
                               ? math.min(360.0, viewportWidth * 0.46)
                               : (isCompactViewport
-                                    ? (viewportWidth - 32 - leftSafe - rightSafe)
+                                    ? (viewportWidth -
+                                          32 -
+                                          leftSafe -
+                                          rightSafe)
                                     : 440.0),
                           maxHeight: isLandscape
                               ? math.max(
@@ -11025,7 +10885,10 @@ class MapScreenState extends State<MapScreen>
                           maxWidth: isLandscape
                               ? math.min(360.0, viewportWidth * 0.46)
                               : (isCompactViewport
-                                    ? (viewportWidth - 32 - leftSafe - rightSafe)
+                                    ? (viewportWidth -
+                                          32 -
+                                          leftSafe -
+                                          rightSafe)
                                     : 420.0),
                           maxHeight: isLandscape
                               ? math.max(
@@ -11082,7 +10945,10 @@ class MapScreenState extends State<MapScreen>
                                     ? math.min(380.0, viewportWidth * 0.48)
                                     : math.min(350.0, viewportWidth * 0.44))
                               : (isCompactViewport
-                                    ? (viewportWidth - 24 - leftSafe - rightSafe)
+                                    ? (viewportWidth -
+                                          24 -
+                                          leftSafe -
+                                          rightSafe)
                                     : 460.0),
                           maxHeight: isLandscape
                               ? (_isRouteSheetExpanded
@@ -11496,8 +11362,7 @@ class MapScreenState extends State<MapScreen>
           onPressed: () {
             setState(() {
               _isSearchPageActive = false;
-              _isLoadingSuggestions = false;
-              _suggestions = [];
+              _clearSuggestions();
               _searchFocusNode.unfocus();
             });
           },
@@ -11552,15 +11417,11 @@ class MapScreenState extends State<MapScreen>
                       isDense: true,
                       contentPadding: const EdgeInsets.symmetric(vertical: 11),
                     ),
-                    onChanged: (value) {
-                      setState(() {});
-                      _onSearchChanged(value);
-                    },
+                    onChanged: _onSearchChanged,
                     onSubmitted: (val) {
                       if (val.isNotEmpty) {
                         setState(() {
                           _isSearchPageActive = false;
-                          _isLoadingSuggestions = false;
                         });
                         _searchAndRoute();
                       }
@@ -11590,8 +11451,7 @@ class MapScreenState extends State<MapScreen>
                     onPressed: () {
                       setState(() {
                         _searchController.clear();
-                        _suggestions = [];
-                        _isLoadingSuggestions = false;
+                        _clearSuggestions();
                       });
                     },
                     icon: Icon(
@@ -11612,7 +11472,7 @@ class MapScreenState extends State<MapScreen>
                       setState(() {
                         _isRoutePlanningMode = true;
                         _isEditingOrigin = false;
-                        _suggestions = [];
+                        _clearSuggestions();
                       });
                       WidgetsBinding.instance.addPostFrameCallback((_) {
                         if (mounted) _destinationFocusNode.requestFocus();
@@ -11659,7 +11519,7 @@ class MapScreenState extends State<MapScreen>
                   _isRoutePlanningMode =
                       _routePoints.isNotEmpty || _destination != null;
                   _isSearchPageActive = false;
-                  _suggestions = [];
+                  _clearSuggestions();
                   _originFocusNode.unfocus();
                   _destinationFocusNode.unfocus();
                 });
@@ -11684,7 +11544,7 @@ class MapScreenState extends State<MapScreen>
                 onPressed: () {
                   setState(() {
                     _isSearchPageActive = false;
-                    _suggestions = [];
+                    _clearSuggestions();
                   });
                   _originFocusNode.unfocus();
                   _destinationFocusNode.unfocus();
@@ -11763,18 +11623,14 @@ class MapScreenState extends State<MapScreen>
                                 vertical: 10,
                               ),
                             ),
-                            onTap: () =>
-                                setState(() => _isEditingOrigin = true),
-                            onChanged: (val) {
-                              setState(() => _isEditingOrigin = true);
-                              _onSearchChanged(val);
-                            },
+                            onTap: () => _editEndpoint(origin: true),
+                            onChanged: (val) => _onSearchChanged(val, origin: true),
                             onSubmitted: (_) {
                               if (_searchController.text.isNotEmpty) {
                                 setState(() => _isSearchPageActive = false);
                                 _searchAndRoute();
                               } else {
-                                setState(() => _isEditingOrigin = false);
+                                _editEndpoint(origin: false);
                                 _destinationFocusNode.requestFocus();
                               }
                             },
@@ -11792,7 +11648,7 @@ class MapScreenState extends State<MapScreen>
                               setState(() {
                                 _originController.clear();
                                 _customOrigin = null;
-                                _suggestions = [];
+                                _clearSuggestions();
                                 _isEditingOrigin = true;
                               });
                               _originFocusNode.requestFocus();
@@ -11854,12 +11710,8 @@ class MapScreenState extends State<MapScreen>
                                 vertical: 10,
                               ),
                             ),
-                            onTap: () =>
-                                setState(() => _isEditingOrigin = false),
-                            onChanged: (val) {
-                              setState(() => _isEditingOrigin = false);
-                              _onSearchChanged(val);
-                            },
+                            onTap: () => _editEndpoint(origin: false),
+                            onChanged: _onSearchChanged,
                             onSubmitted: (val) {
                               if (val.isNotEmpty) {
                                 setState(() => _isSearchPageActive = false);
@@ -11880,7 +11732,7 @@ class MapScreenState extends State<MapScreen>
                               setState(() {
                                 _searchController.clear();
                                 _destination = null;
-                                _suggestions = [];
+                                _clearSuggestions();
                                 _isEditingOrigin = false;
                               });
                               _destinationFocusNode.requestFocus();
@@ -11990,7 +11842,7 @@ class MapScreenState extends State<MapScreen>
                         _isChoosingOriginOnMap = _isRoutePlanningMode
                             ? _isEditingOrigin
                             : false;
-                        _suggestions = [];
+                        _clearSuggestions();
                         _searchFocusNode.unfocus();
                         _originFocusNode.unfocus();
                         _destinationFocusNode.unfocus();
@@ -12007,7 +11859,7 @@ class MapScreenState extends State<MapScreen>
                         setState(() {
                           _isRoutePlanningMode = true;
                           _isEditingOrigin = false;
-                          _suggestions = [];
+                          _clearSuggestions();
                         });
                         WidgetsBinding.instance.addPostFrameCallback((_) {
                           if (mounted) _destinationFocusNode.requestFocus();
@@ -12024,8 +11876,7 @@ class MapScreenState extends State<MapScreen>
                         setState(() {
                           _originController.text = 'Your location';
                           _customOrigin = null;
-                          _suggestions = [];
-                          _isLoadingSuggestions = false;
+                          _clearSuggestions();
                         });
                         if (_hasValidDestination()) {
                           setState(() => _isSearchPageActive = false);
@@ -12123,8 +11974,7 @@ class MapScreenState extends State<MapScreen>
               setState(() {
                 _originController.text = 'Your location';
                 _customOrigin = null;
-                _suggestions = [];
-                _isLoadingSuggestions = false;
+                _clearSuggestions();
               });
               if (_hasValidDestination()) {
                 setState(() => _isSearchPageActive = false);
@@ -12234,7 +12084,7 @@ class MapScreenState extends State<MapScreen>
               onTap: () {
                 setState(() {
                   _isSearchPageActive = false;
-                  _isLoadingSuggestions = false;
+                  _clearSuggestions();
                 });
                 _searchFocusNode.unfocus();
                 locatePothole(p.location, p.docId);
@@ -12326,7 +12176,7 @@ class MapScreenState extends State<MapScreen>
               onTap: () {
                 setState(() {
                   _isSearchPageActive = false;
-                  _isLoadingSuggestions = false;
+                  _clearSuggestions();
                 });
                 _selectSuggestion(s);
               },
@@ -12479,7 +12329,7 @@ class MapScreenState extends State<MapScreen>
               _isChoosingOriginOnMap = _isRoutePlanningMode
                   ? _isEditingOrigin
                   : false;
-              _suggestions = [];
+              _clearSuggestions();
               _searchFocusNode.unfocus();
               _originFocusNode.unfocus();
               _destinationFocusNode.unfocus();
@@ -12623,7 +12473,7 @@ class MapScreenState extends State<MapScreen>
                                 _isSearchPageActive = true;
                                 _isRoutePlanningMode = true;
                                 _isEditingOrigin = false;
-                                _suggestions = [];
+                                _clearSuggestions();
                               });
                               WidgetsBinding.instance.addPostFrameCallback((_) {
                                 if (mounted) {
@@ -12694,6 +12544,8 @@ class MapScreenState extends State<MapScreen>
 
   Widget _buildMapStatusChips(bool isDark, bool showMarkers) {
     final bool hasLocationIssue = _isLocationDisabled || _isPermissionDenied;
+    final showGps =
+        !hasLocationIssue && !_useMockLocation && !_isSimulatingRoute;
     final bool emptyFiltered =
         showMarkers &&
         _effectivePotholes.isNotEmpty &&
@@ -12706,7 +12558,9 @@ class MapScreenState extends State<MapScreen>
         !_hasActiveDefectFilter &&
         !(hasLocationIssue &&
             (_dismissedLocationPrompt || widget.isTourActive))) {
-      return const SizedBox.shrink();
+      return showGps
+          ? GpsIndicator(monitor: _gpsAccuracy)
+          : const SizedBox.shrink();
     }
 
     return Padding(
@@ -12777,6 +12631,7 @@ class MapScreenState extends State<MapScreen>
             spacing: 8,
             runSpacing: 6,
             children: [
+              if (showGps) GpsIndicator(monitor: _gpsAccuracy),
               if (!_isOffline && _hasPartialTileFallback)
                 ActionChip(
                   avatar: const Icon(Icons.refresh_rounded, size: 16),
@@ -13128,7 +12983,7 @@ class MapScreenState extends State<MapScreen>
         _isSearchPageActive = true;
         _isRoutePlanningMode = true;
         _isEditingOrigin = editOrigin;
-        _suggestions = [];
+        _clearSuggestions();
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -13524,6 +13379,19 @@ class MapScreenState extends State<MapScreen>
     );
   }
 
+  int _roadDefectCount(int potholes, RouteHazardSummary? summary) =>
+      potholes + (summary?.totalOtherDefectsCount ?? 0);
+
+  String _roadDefectPhrase(int count) => count == 0
+      ? 'No reported defects'
+      : '$count road defect${count == 1 ? '' : 's'}';
+
+  String _roadDefectBreakdown(int potholes, RouteHazardSummary? summary) => [
+    if (potholes > 0) '$potholes pothole${potholes == 1 ? '' : 's'}',
+    if (summary != null && summary.totalOtherDefectsCount > 0)
+      summary.otherDefectsSummary,
+  ].join(' · ');
+
   Widget _buildUpperPotholeCountdownNotification({
     required int activePotholeCount,
     required bool isDark,
@@ -13532,6 +13400,8 @@ class MapScreenState extends State<MapScreen>
   }) {
     final bool isOnRoute = _destination != null || _routePoints.isNotEmpty;
     final NavigationHazardState? nav = _navHazardState;
+    final summary = _activeRouteIndex?.summary;
+    final defectCount = _roadDefectCount(activePotholeCount, summary);
     final encounterId =
         nav?.nextEncounter?.encounterId ??
         _upcomingHazard?.encounterId ??
@@ -13547,7 +13417,6 @@ class MapScreenState extends State<MapScreen>
         !_isLocationDisabled &&
         !_isPermissionDenied &&
         ((nav?.nextEncounter != null) || _upcomingHazard != null);
-    final RouteSwitchSuggestion? suggestion = _routeSwitchSuggestion;
     final bool isUsingSavedData =
         widget.isUsingCachedData || _routeUsingCachedGeometry;
     final bool isUpdatingRoute =
@@ -13571,26 +13440,46 @@ class MapScreenState extends State<MapScreen>
       required String title,
       String? subtitle,
       bool showSpinner = false,
+      VoidCallback? onDismiss,
     }) {
+      final isWarning = onDismiss != null;
       return Semantics(
         liveRegion: true,
+        onDismiss: onDismiss,
         label: subtitle != null && subtitle.isNotEmpty
             ? '$title $subtitle'
             : title,
         child: Padding(
           padding: EdgeInsets.only(top: isLandscape ? 0 : 8),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+            key: isWarning
+                ? const ValueKey('prominent-road-defect-warning')
+                : null,
+            constraints: isWarning
+                ? BoxConstraints(minHeight: isLandscape ? 48 : 60)
+                : null,
+            padding: isWarning
+                ? const EdgeInsets.only(left: 13, right: 4)
+                : const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
             decoration: BoxDecoration(
               color: bg,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: border.withValues(alpha: 0.75)),
+              border: Border.all(
+                color: isWarning ? border : border.withValues(alpha: 0.75),
+                width: isWarning ? 2 : 1,
+              ),
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.08),
                   blurRadius: 10,
                   offset: const Offset(0, 3),
                 ),
+                if (isWarning)
+                  BoxShadow(
+                    color: border.withValues(alpha: isDark ? 0.30 : 0.20),
+                    blurRadius: 12,
+                    offset: const Offset(0, 3),
+                  ),
               ],
             ),
             child: Row(
@@ -13604,6 +13493,16 @@ class MapScreenState extends State<MapScreen>
                       strokeWidth: 2,
                       color: border,
                     ),
+                  )
+                else if (isWarning)
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: border.withValues(alpha: 0.20),
+                    ),
+                    child: Icon(icon, color: fg, size: 21),
                   )
                 else
                   Icon(icon, color: border, size: 17),
@@ -13619,7 +13518,7 @@ class MapScreenState extends State<MapScreen>
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: fg,
-                          fontSize: 12.5,
+                          fontSize: isWarning ? 16 : 12.5,
                           fontWeight: FontWeight.w800,
                         ),
                       ),
@@ -13631,14 +13530,22 @@ class MapScreenState extends State<MapScreen>
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: fg.withValues(alpha: 0.88),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
+                            fontSize: isWarning ? 13 : 11,
+                            fontWeight: isWarning
+                                ? FontWeight.w700
+                                : FontWeight.w600,
                           ),
                         ),
                       ],
                     ],
                   ),
                 ),
+                if (onDismiss != null)
+                  IconButton(
+                    tooltip: 'Dismiss road warning',
+                    onPressed: onDismiss,
+                    icon: Icon(Icons.close_rounded, color: fg, size: 20),
+                  ),
               ],
             ),
           ),
@@ -13659,27 +13566,25 @@ class MapScreenState extends State<MapScreen>
     }
 
     if (isWaitingLocation) {
-      final List<String> waitMeta = [
-        if (activePotholeCount > 0)
-          '$activePotholeCount reported pothole${activePotholeCount == 1 ? '' : 's'} on route',
-        if (isUsingSavedData) 'Using saved pothole data.',
-      ];
       return buildCompactStatusBanner(
         bg: isDark ? const Color(0xF21F2937) : const Color(0xFAFFFBEB),
         border: const Color(0xFFD97706),
         fg: isDark ? const Color(0xFFFDE68A) : const Color(0xFF92400E),
         icon: Icons.gps_not_fixed_rounded,
         title: 'Waiting for location...',
-        subtitle: waitMeta.isEmpty ? null : waitMeta.join(' · '),
+        subtitle: isUsingSavedData ? 'Using saved defect data.' : null,
       );
     }
 
-    // Clear-path state when on a route with no remaining hazards ahead.
     if (!hasUpcomingHazard) {
-      if (!isOnRoute) return const SizedBox.shrink();
+      if (!isOnRoute || !_hasUsableDrivingRoute) return const SizedBox.shrink();
+      if (defectCount > 0 &&
+          !isUsingSavedData &&
+          nav?.isLowAccuracy != true &&
+          nav?.isStaleLocation != true) {
+        return const SizedBox.shrink();
+      }
       final List<String> clearSubParts = [
-        if (activePotholeCount > 0)
-          '$activePotholeCount reported on route (all passed)',
         if (nav?.isLowAccuracy == true) 'Location accuracy is low.',
         if (nav?.isStaleLocation == true) 'GPS signal delayed.',
         if (isUsingSavedData) 'Using saved pothole data.',
@@ -13695,417 +13600,53 @@ class MapScreenState extends State<MapScreen>
           : const Color(0xFF065F46);
 
       return buildCompactStatusBanner(
-        bg: clearBg,
-        border: clearBorder,
-        fg: clearFg,
-        icon: Icons.verified_user_rounded,
-        title: 'No reported potholes ahead on this route.',
+        bg: defectCount > 0
+            ? (isDark ? const Color(0xF2331E09) : const Color(0xFAFFFBEB))
+            : clearBg,
+        border: defectCount > 0 ? const Color(0xFFD97706) : clearBorder,
+        fg: defectCount > 0
+            ? (isDark ? const Color(0xFFFDE68A) : const Color(0xFF92400E))
+            : clearFg,
+        icon: defectCount > 0
+            ? Icons.warning_amber_rounded
+            : Icons.verified_user_rounded,
+        title: '${_roadDefectPhrase(defectCount)} on route',
         subtitle: clearSubParts.isEmpty ? null : clearSubParts.join(' · '),
       );
     }
 
-    final double distanceMeters =
-        nav?.distanceToNextMeters ?? _upcomingHazard?.distanceMeters ?? 0;
-    final int meters = distanceMeters.round().clamp(0, 999999);
-    final String upcomingBarangay =
-        nav?.nextEncounter?.hazard.barangay ?? _upcomingHazard?.barangay ?? '';
-    final String formattedAhead = RoutePotholeAdvisor.formatDistanceAhead(
-      distanceMeters,
-    );
-    final bool isImmediate = meters <= 22 || _warningBanner.value.highlighted;
-    final bool isClose = !isImmediate && meters <= 150;
+    final distance =
+        nav?.distanceToNextMeters ?? _upcomingHazard?.distanceMeters ?? 0.0;
+    final immediate = distance <= 22 || _warningBanner.value.highlighted;
+    final color = immediate ? const Color(0xFFEF4444) : const Color(0xFFF59E0B);
+    final subtitle = [
+      if (distance <= _proximityCircleRadiusMeters)
+        'In your proximity · Slow down'
+      else
+        RoutePotholeAdvisor.formatDistanceAhead(distance),
+      if (nav?.isLowAccuracy == true) 'Low GPS accuracy',
+      if (isUsingSavedData) 'Saved data',
+    ].join(' · ');
 
-    final Color surfaceBg = isImmediate
-        ? (isDark ? const Color(0xF50F172A) : const Color(0xFAFFFFFF))
-        : (isClose
-              ? (isDark ? const Color(0xF2331E09) : const Color(0xF7FFFBEB))
-              : (isDark ? const Color(0xF2151922) : const Color(0xFAFFFFFF)));
-    final Color borderColor = isImmediate
-        ? const Color(0xFFEF4444).withValues(alpha: 0.55)
-        : (isClose
-              ? (isDark ? const Color(0xFFD97706) : const Color(0xFFF59E0B))
-              : (isDark ? const Color(0xFF2D3544) : const Color(0xFFE2E8F0)));
-    final Color titleFg = isImmediate
-        ? (isDark ? Colors.white : const Color(0xFF0F172A))
-        : (isDark ? Colors.white : const Color(0xFF0F172A));
-    final Color subtitleFg = isImmediate
-        ? (isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B))
-        : (isClose
-              ? (isDark ? const Color(0xFFFDE68A) : const Color(0xFF92400E))
-              : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF475569)));
-    final Color accentColor = isImmediate
-        ? const Color(0xFFEF4444)
-        : (isClose ? const Color(0xFFF59E0B) : const Color(0xFF0EA5E9));
-    final Color meterPillBg = isImmediate
-        ? const Color(0xFFEF4444)
-        : (isClose
-              ? const Color(0xFFF59E0B)
-              : (isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9)));
-    final Color meterPillFg = isImmediate
-        ? Colors.white
-        : (isClose
-              ? const Color(0xFF111827)
-              : (isDark ? Colors.white : const Color(0xFF0F172A)));
-
-    final double approachProgress = (1.0 - (distanceMeters / 500.0)).clamp(
-      0.05,
-      1.0,
-    );
-
-    final List<String> metaParts = [];
-    if (isOnRoute && nav != null && nav.totalRoutePotholeCount > 0) {
-      metaParts.add(
-        '${nav.remainingPotholeCount} ahead · ${nav.totalRoutePotholeCount} on route',
-      );
-    } else if (isOnRoute && activePotholeCount > 0) {
-      metaParts.add('$activePotholeCount on route');
-    } else if (!isOnRoute) {
-      metaParts.add('Nearby ahead');
-    }
-    if (upcomingBarangay.isNotEmpty) {
-      final lowerBrgy = upcomingBarangay.trim().toLowerCase();
-      metaParts.add(
-        (lowerBrgy.startsWith('brgy') || lowerBrgy.startsWith('barangay'))
-            ? upcomingBarangay.trim()
-            : 'Brgy. ${upcomingBarangay.trim()}',
-      );
-    }
-    if (isOnRoute && _nextPotholeEta != null && _nextPotholeEta!.isNotEmpty) {
-      metaParts.add('~$_nextPotholeEta');
-    }
-    if (nav?.isLowAccuracy == true) {
-      metaParts.add('Location accuracy is low.');
-    }
-    if (isUsingSavedData) {
-      metaParts.add('Using saved pothole data.');
-    }
-    final String metaLine = metaParts.join(' · ');
-
+    final defectName = _upcomingCombinedDefectLabel.isNotEmpty
+        ? _upcomingCombinedDefectLabel
+        : (nav?.nextEncounter?.hazard.alertDefectName ??
+              _upcomingHazard?.defectName ??
+              'Road defect');
     return GestureDetector(
-      onHorizontalDragEnd: (details) {
-        _dismissWarningBanner();
-      },
-      child: Semantics(
-        liveRegion: true,
+      onHorizontalDragEnd: (_) => _dismissWarningBanner(),
+      child: buildCompactStatusBanner(
+        bg: immediate
+            ? (isDark ? const Color(0xFF450A0A) : const Color(0xFFFFF1F2))
+            : (isDark ? const Color(0xFF422006) : const Color(0xFFFFFBEB)),
+        border: color,
+        fg: immediate
+            ? (isDark ? const Color(0xFFFEE2E2) : const Color(0xFF881337))
+            : (isDark ? const Color(0xFFFEF3C7) : const Color(0xFF78350F)),
+        icon: Icons.warning_amber_rounded,
+        title: '$defectName ahead',
+        subtitle: subtitle,
         onDismiss: _dismissWarningBanner,
-        label: 'Pothole ahead, $formattedAhead. $metaLine',
-        child: Padding(
-          padding: EdgeInsets.only(top: isLandscape ? 0 : 8),
-          child: _PulsingAlertFrame(
-            active: isImmediate,
-            borderRadius: BorderRadius.circular(
-              isLandscape ? 24 : (isImmediate ? 18 : 16),
-            ),
-            baseColor: surfaceBg,
-            glowColor: const Color(0xFFEF4444),
-            idleBorderColor: borderColor,
-            idleBorderWidth: isImmediate ? 1.2 : 1.15,
-            idleShadow: BoxShadow(
-              color: Colors.black.withValues(
-                alpha: isImmediate ? 0.32 : (isDark ? 0.40 : 0.12),
-              ),
-              blurRadius: isImmediate ? 18 : 14,
-              offset: Offset(0, isImmediate ? 6 : 4),
-            ),
-            child: isLandscape
-                ? SizedBox(
-                    height: 48,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(10, 0, 2, 0),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 28,
-                            height: 28,
-                            decoration: BoxDecoration(
-                              color: isImmediate
-                                  ? const Color(
-                                      0xFFEF4444,
-                                    ).withValues(alpha: 0.18)
-                                  : accentColor.withValues(alpha: 0.14),
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(
-                              isImmediate
-                                  ? Icons.warning_amber_rounded
-                                  : Icons.remove_road_rounded,
-                              color: isImmediate
-                                  ? const Color(0xFFF87171)
-                                  : accentColor,
-                              size: 16,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              'Pothole ahead',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: titleFg,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: meterPillBg,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Text(
-                              formattedAhead,
-                              style: TextStyle(
-                                color: meterPillFg,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ),
-                          Semantics(
-                            container: true,
-                            button: true,
-                            label: 'Dismiss pothole warning',
-                            child: InkWell(
-                              onTap: _dismissWarningBanner,
-                              borderRadius: BorderRadius.circular(24),
-                              child: SizedBox(
-                                width: 40,
-                                height: 48,
-                                child: Center(
-                                  child: Icon(
-                                    Icons.close_rounded,
-                                    color: isImmediate
-                                        ? (isDark
-                                              ? Colors.white60
-                                              : const Color(0xFF475569))
-                                        : titleFg.withValues(alpha: 0.6),
-                                    size: 16,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                : Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: isImmediate
-                              ? const Color(0xFFEF4444).withValues(alpha: 0.18)
-                              : accentColor.withValues(alpha: 0.14),
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          isImmediate
-                              ? Icons.warning_amber_rounded
-                              : Icons.remove_road_rounded,
-                          color: isImmediate
-                              ? const Color(0xFFF87171)
-                              : accentColor,
-                          size: 19,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    'Pothole ahead',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: titleFg,
-                                      fontSize: 14.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: meterPillBg,
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  child: Text(
-                                    formattedAhead,
-                                    style: TextStyle(
-                                      color: meterPillFg,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w800,
-                                      fontFeatures: const [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            if (metaLine.isNotEmpty) ...[
-                              const SizedBox(height: 3),
-                              Text(
-                                metaLine,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: subtitleFg,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      Semantics(
-                        container: true,
-                        button: true,
-                        label: 'Dismiss pothole warning',
-                        child: InkWell(
-                          onTap: _dismissWarningBanner,
-                          borderRadius: BorderRadius.circular(24),
-                          child: SizedBox(
-                            width: 48,
-                            height: 48,
-                            child: Center(
-                              child: Icon(
-                                Icons.close_rounded,
-                                color: isImmediate
-                                    ? (isDark
-                                          ? Colors.white60
-                                          : const Color(0xFF475569))
-                                    : titleFg.withValues(alpha: 0.6),
-                                size: 18,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (suggestion != null && isOnRoute)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                    child: Material(
-                      color: Colors.transparent,
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () => _takeDetourAroundHazard(
-                          suggestion.recommendedRouteIndex,
-                        ),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isImmediate
-                                ? Colors.white.withValues(alpha: 0.18)
-                                : const Color(
-                                    0xFF0D9488,
-                                  ).withValues(alpha: 0.13),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: isImmediate
-                                  ? Colors.white.withValues(alpha: 0.45)
-                                  : const Color(
-                                      0xFF0D9488,
-                                    ).withValues(alpha: 0.45),
-                            ),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.alt_route_rounded,
-                                size: 15,
-                                color: isImmediate
-                                    ? Colors.white
-                                    : (isDark
-                                          ? const Color(0xFF5EEAD4)
-                                          : const Color(0xFF0F766E)),
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  '${suggestion.routeLabel} avoids ${suggestion.hazardsAvoided} reported pothole${suggestion.hazardsAvoided == 1 ? '' : 's'} (${suggestion.recommendedHazards} vs ${suggestion.currentHazards})',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: isImmediate
-                                        ? Colors.white
-                                        : (isDark
-                                              ? const Color(0xFF99F6E4)
-                                              : const Color(0xFF0F766E)),
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                'Switch',
-                                style: TextStyle(
-                                  color: isImmediate
-                                      ? Colors.white
-                                      : (isDark
-                                            ? const Color(0xFF2DD4BF)
-                                            : const Color(0xFF0D9488)),
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w900,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                LinearProgressIndicator(
-                  value: approachProgress,
-                  minHeight: 2.5,
-                  backgroundColor: isImmediate
-                      ? Colors.white.withValues(alpha: 0.08)
-                      : borderColor.withValues(alpha: 0.25),
-                  valueColor: AlwaysStoppedAnimation<Color>(
-                    isImmediate ? const Color(0xFFEF4444) : accentColor,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -14176,12 +13717,71 @@ class MapScreenState extends State<MapScreen>
     return Icons.arrow_upward_rounded;
   }
 
+  ({int stepIndex, double remainingMeters}) _resolveLiveNavigationStep() {
+    if (_routeSteps.isEmpty) {
+      return (stepIndex: 0, remainingMeters: 0.0);
+    }
+    if (_selectedStepIndex != null && !_isNavigating && !_isSimulatingRoute) {
+      final int idx = _selectedStepIndex!.clamp(0, _routeSteps.length - 1);
+      return (stepIndex: idx, remainingMeters: _routeSteps[idx].distanceMeters);
+    }
+    if (!_isNavigating && !_isSimulatingRoute) {
+      return (stepIndex: 0, remainingMeters: _routeSteps[0].distanceMeters);
+    }
+
+    double traveledMeters = _simulatedChainMeters;
+    if (!_isSimulatingRoute) {
+      final LatLng? pos = _currentPosition;
+      final List<LatLng>? path = _activeRouteForPuckSnap();
+      if (pos != null && path != null && path.length >= 2) {
+        double bestDist = double.infinity;
+        double bestAlong = 0.0;
+        double cum = 0.0;
+        for (int i = 0; i < path.length - 1; i++) {
+          final LatLng a = path[i];
+          final LatLng b = path[i + 1];
+          final double segLen = Geolocator.distanceBetween(
+            a.latitude,
+            a.longitude,
+            b.latitude,
+            b.longitude,
+          );
+          final double d = _distancePointToSegmentMeters(pos, a, b);
+          if (d < bestDist) {
+            bestDist = d;
+            final double dA = Geolocator.distanceBetween(
+              a.latitude,
+              a.longitude,
+              pos.latitude,
+              pos.longitude,
+            );
+            bestAlong = cum + dA.clamp(0.0, segLen);
+          }
+          cum += segLen;
+        }
+        traveledMeters = bestAlong;
+      } else {
+        traveledMeters = 0.0;
+      }
+    }
+
+    double cumEnd = 0.0;
+    for (int i = 0; i < _routeSteps.length; i++) {
+      cumEnd += _routeSteps[i].distanceMeters;
+      if (traveledMeters < cumEnd - 12.0 || i == _routeSteps.length - 1) {
+        final double remaining = (cumEnd - traveledMeters).clamp(
+          0.0,
+          _routeSteps[i].distanceMeters,
+        );
+        return (stepIndex: i, remainingMeters: remaining);
+      }
+    }
+    return (stepIndex: 0, remainingMeters: _routeSteps[0].distanceMeters);
+  }
+
   String _currentStepInstruction() {
     if (_routeSteps.isEmpty) return '';
-    final int stepIdx =
-        (_selectedStepIndex != null && _selectedStepIndex! < _routeSteps.length)
-        ? _selectedStepIndex!
-        : 0;
+    final int stepIdx = _resolveLiveNavigationStep().stepIndex;
     final currentStep = _routeSteps[stepIdx];
     return currentStep.instruction.isNotEmpty
         ? currentStep.instruction
@@ -14193,12 +13793,7 @@ class MapScreenState extends State<MapScreen>
   void _speakCurrentStepInstruction() {
     if (kIsWeb || _routeSteps.isEmpty) return;
     try {
-      final int stepIdx =
-          (_selectedStepIndex != null &&
-              _selectedStepIndex! < _routeSteps.length)
-          ? _selectedStepIndex!
-          : 0;
-      final double stepDist = _routeSteps[stepIdx].distanceMeters;
+      final double stepDist = _resolveLiveNavigationStep().remainingMeters;
       final String stepDistStr = stepDist >= 1000
           ? '${(stepDist / 1000).toStringAsFixed(1)} km'
           : '${stepDist.round()} m';
@@ -14211,20 +13806,27 @@ class MapScreenState extends State<MapScreen>
     required int activePotholeCount,
     String? navHeadline,
   }) {
-    final int remainingCount =
-        _navHazardState?.remainingPotholeCount ?? activePotholeCount;
+    final defectCount = _roadDefectCount(
+      activePotholeCount,
+      _activeRouteIndex?.summary,
+    );
     final String routeHazardNote = _routePoints.isEmpty
-        ? 'Pothole radar active'
-        : (_navHazardState != null && activePotholeCount > 0
-              ? '$remainingCount ahead · $activePotholeCount on route'
-              : '$activePotholeCount reported pothole${activePotholeCount == 1 ? '' : 's'} on route');
+        ? 'Road defect alerts active'
+        : '${_roadDefectPhrase(defectCount)} on route';
 
     final double? nextHazardMeters =
         _navHazardState?.distanceToNextMeters ??
         _upcomingHazard?.distanceMeters;
+    final nextDefect = _upcomingCombinedDefectLabel.isNotEmpty
+        ? _upcomingCombinedDefectLabel
+        : (_navHazardState?.nextEncounter?.hazard.alertDefectName ??
+              _upcomingHazard?.defectName ??
+              'Road defect');
     final String hazardGuidance = nextHazardMeters == null
         ? routeHazardNote
-        : 'Next pothole: ${RoutePotholeAdvisor.formatDistanceAhead(nextHazardMeters)}';
+        : (nextHazardMeters <= _proximityCircleRadiusMeters
+              ? 'Next: $nextDefect · In your proximity'
+              : 'Next: $nextDefect · ${RoutePotholeAdvisor.formatDistanceAhead(nextHazardMeters)}');
 
     if (_routeSteps.isEmpty) {
       return Container(
@@ -14246,7 +13848,11 @@ class MapScreenState extends State<MapScreen>
         ),
         child: Row(
           children: [
-            const Icon(Icons.arrow_upward_rounded, color: Colors.white, size: 32),
+            const Icon(
+              Icons.arrow_upward_rounded,
+              color: Colors.white,
+              size: 32,
+            ),
             const SizedBox(width: 14),
             Expanded(
               child: Column(
@@ -14254,7 +13860,9 @@ class MapScreenState extends State<MapScreen>
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    navHeadline?.isNotEmpty == true ? navHeadline! : 'Follow Route',
+                    navHeadline?.isNotEmpty == true
+                        ? navHeadline!
+                        : 'Follow Route',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -14266,7 +13874,7 @@ class MapScreenState extends State<MapScreen>
                   const SizedBox(height: 2),
                   Text(
                     hazardGuidance,
-                    maxLines: 1,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: nextHazardMeters != null
@@ -14284,13 +13892,11 @@ class MapScreenState extends State<MapScreen>
       );
     }
 
-    final int stepIdx =
-        (_selectedStepIndex != null && _selectedStepIndex! < _routeSteps.length)
-        ? _selectedStepIndex!
-        : 0;
+    final liveStep = _resolveLiveNavigationStep();
+    final int stepIdx = liveStep.stepIndex;
     final currentStep = _routeSteps[stepIdx];
     final IconData maneuverIcon = _getStepIconData(currentStep);
-    final double stepDist = currentStep.distanceMeters;
+    final double stepDist = liveStep.remainingMeters;
     final String stepDistStr = stepDist >= 1000
         ? '${(stepDist / 1000).toStringAsFixed(1)} km'
         : '${stepDist.round()} m';
@@ -14347,9 +13953,10 @@ class MapScreenState extends State<MapScreen>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (stepDist >= 15)
+                        if (stepDist >= 10 ||
+                            currentStep.maneuverType != 'arrive')
                           Text(
-                            stepDistStr,
+                            stepDist >= 10 ? 'In $stepDistStr' : 'Now',
                             style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 13,
@@ -14368,7 +13975,7 @@ class MapScreenState extends State<MapScreen>
                             height: 1.2,
                           ),
                         ),
-                        if (activePotholeCount > 0) ...[
+                        if (nextHazardMeters != null || defectCount > 0) ...[
                           const SizedBox(height: 4),
                           Row(
                             children: [
@@ -14381,7 +13988,7 @@ class MapScreenState extends State<MapScreen>
                               Flexible(
                                 child: Text(
                                   hazardGuidance,
-                                  maxLines: 1,
+                                  maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     color: Color(0xFFFBBF24),
@@ -14430,11 +14037,7 @@ class MapScreenState extends State<MapScreen>
                   ),
                 ),
                 const SizedBox(width: 8),
-                Icon(
-                  _getStepIconData(nextStep),
-                  color: Colors.white,
-                  size: 18,
-                ),
+                Icon(_getStepIconData(nextStep), color: Colors.white, size: 18),
               ],
             ),
           ),
@@ -14698,16 +14301,19 @@ class MapScreenState extends State<MapScreen>
           (_selectedRouteIndex + 1) % _alternativeRoutes.length;
       _selectActiveRoute(nextIndex);
       if (_routePoints.isNotEmpty) {
-        _applyDrivingCameraAngle(DrivingCameraAngle.overview, showNotice: false);
+        _applyDrivingCameraAngle(
+          DrivingCameraAngle.overview,
+          showNotice: false,
+        );
       } else {
         _alignDrivingCameraToActiveRoute(livePos);
       }
       final int hazards = _selectedRouteIndex < _routePotholeCounts.length
           ? _routePotholeCounts[_selectedRouteIndex]
           : _potholesOnRoute.length;
-      final String hazardText = hazards == 0
-          ? '0 potholes'
-          : '$hazards pothole${hazards == 1 ? '' : 's'}';
+      final hazardText = _roadDefectPhrase(
+        _roadDefectCount(hazards, _activeRouteIndex?.summary),
+      );
       _showDrivingHudNotice(
         'Rerouted · Route ${nextIndex + 1}/${_alternativeRoutes.length} ($hazardText)',
       );
@@ -14727,10 +14333,7 @@ class MapScreenState extends State<MapScreen>
       _isManualRerouting = true;
       _customOrigin = null;
     });
-    _showDrivingHudNotice(
-      'Rerouting...',
-      duration: const Duration(seconds: 6),
-    );
+    _showDrivingHudNotice('Rerouting...', duration: const Duration(seconds: 6));
 
     try {
       await _calculateRoute(
@@ -14765,16 +14368,19 @@ class MapScreenState extends State<MapScreen>
       }
 
       if (_routePoints.isNotEmpty) {
-        _applyDrivingCameraAngle(DrivingCameraAngle.overview, showNotice: false);
+        _applyDrivingCameraAngle(
+          DrivingCameraAngle.overview,
+          showNotice: false,
+        );
       } else {
         _alignDrivingCameraToActiveRoute(livePos);
       }
       final int hazards = _selectedRouteIndex < _routePotholeCounts.length
           ? _routePotholeCounts[_selectedRouteIndex]
           : _potholesOnRoute.length;
-      final String hazardText = hazards == 0
-          ? 'clear road'
-          : '$hazards pothole${hazards == 1 ? '' : 's'}';
+      final hazardText = _roadDefectPhrase(
+        _roadDefectCount(hazards, _activeRouteIndex?.summary),
+      );
       _showDrivingHudNotice(
         'Rerouted · Route ${_selectedRouteIndex + 1}/${_alternativeRoutes.isEmpty ? 1 : _alternativeRoutes.length} ($hazardText)',
       );
@@ -14818,8 +14424,7 @@ class MapScreenState extends State<MapScreen>
                   ),
                 ),
           badgeText: _drivingCameraAngle.shortBadge,
-          tooltip:
-              'Camera angle: ${_drivingCameraAngle.label} (tap to switch)',
+          tooltip: 'Camera angle: ${_drivingCameraAngle.label} (tap to switch)',
           onPressed: () {
             HapticFeedback.selectionClick();
             _applyDrivingCameraAngle(
@@ -14837,7 +14442,7 @@ class MapScreenState extends State<MapScreen>
             setState(() {
               _isSearchPageActive = true;
               _isRoutePlanningMode = false;
-              _suggestions = [];
+              _clearSuggestions();
             });
             _destinationFocusNode.requestFocus();
           },
@@ -14881,11 +14486,7 @@ class MapScreenState extends State<MapScreen>
                         : const Color(0xFF0284C7),
                   ),
                 )
-              : Icon(
-                  Icons.alt_route_rounded,
-                  color: iconFg,
-                  size: 22,
-                ),
+              : Icon(Icons.alt_route_rounded, color: iconFg, size: 22),
           badgeText: !isReroutingBusy && _alternativeRoutes.length > 1
               ? '${_selectedRouteIndex + 1}/${_alternativeRoutes.length}'
               : null,
@@ -15054,7 +14655,59 @@ class MapScreenState extends State<MapScreen>
     _startFollowing();
   }
 
+  bool get _hasUsableDrivingRoute =>
+      _routePoints.length >= 2 &&
+      _selectedRouteIndex >= 0 &&
+      _selectedRouteIndex < _routeDistances.length &&
+      _routeDistances[_selectedRouteIndex].isFinite &&
+      _routeDistances[_selectedRouteIndex] > 0;
+
   void _startTurnByTurnNavigation(int activePotholeCount) {
+    if (!_hasUsableDrivingRoute) return;
+    var startPosition = _currentPosition;
+    var spokeHazard = false;
+    if (_hasCustomPointA && !_isSimulatingRoute) {
+      final gpsPosition = _useMockLocation
+          ? _currentPosition
+          : _lastRealGpsPosition;
+      final gpsTime = _lastGpsTimestamp;
+      final hasUsableFix =
+          _useMockLocation ||
+          (!_isPermissionDenied &&
+              !_isLocationDisabled &&
+              gpsTime != null &&
+              recentGpsTime(
+                gpsTime,
+                widget.gpsClock?.call() ?? DateTime.now(),
+              ));
+      String? message;
+      if (gpsPosition == null || !hasUsableFix) {
+        message =
+            'Wait for GPS to confirm you’re at Point A, then tap Start driving.';
+        if (!_isLoadingLocation) unawaited(_determinePosition());
+      } else {
+        final distance = GpsTrackerSmoother.distanceMeters(
+          gpsPosition,
+          _customOrigin!,
+        );
+        if (distance > _pointAStartRadiusMeters) {
+          final formattedDistance = RoutePotholeAdvisor.formatRouteDistance(
+            distance,
+          );
+          message =
+              'Point A is $formattedDistance away. Go there, then tap Start driving.';
+          _fitCameraToRoute([gpsPosition, _customOrigin!, ..._routePoints]);
+        }
+      }
+      if (message != null) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(message)));
+        return;
+      }
+      startPosition = gpsPosition;
+    }
+    _navigationTracker?.reset();
     AppSettings.instance.setRouteActive(true);
     _navAutoRecenterTimer?.cancel();
     _drivingHudNoticeTimer?.cancel();
@@ -15064,7 +14717,7 @@ class MapScreenState extends State<MapScreen>
     final double? initialRouteHeading = _routePoints.length >= 2
         ? GpsTrackerSmoother.routeForwardBearingDeg(
             _routePoints,
-            _currentPosition ?? _routePoints.first,
+            startPosition ?? _routePoints.first,
             lookaheadMeters: 30.0,
             maxDistanceMeters: 500.0,
           )
@@ -15093,7 +14746,7 @@ class MapScreenState extends State<MapScreen>
       _selectedStepIndex = null;
     });
 
-    if (_currentPosition != null) {
+    if (startPosition != null) {
       final heading = initialRouteHeading ?? _lastHeadingNotifier.value;
       double? targetRot;
       if (heading != null) {
@@ -15105,28 +14758,32 @@ class MapScreenState extends State<MapScreen>
         } catch (_) {}
       }
       _animatedMapMoveToVisible(
-        _currentPosition!,
+        startPosition,
         17.5,
         isExpandedSheet: false,
         rotationDeg: targetRot,
       );
-      _checkPotholeProximity(_currentPosition!);
+      spokeHazard = _checkPotholeProximity(startPosition);
     }
     _startFollowing();
 
-    // Route Hazard Speech & Banner Notification
-    if (!kIsWeb && AppSettings.instance.mobileVoiceAlertsEnabled) {
-      if (activePotholeCount > 0) {
+    final defectCount = _roadDefectCount(
+      activePotholeCount,
+      _activeRouteIndex?.summary,
+    );
+    final defectPhrase = _roadDefectPhrase(defectCount);
+    if (!spokeHazard && !kIsWeb && AppSettings.instance.mobileVoiceAlertsEnabled) {
+      if (defectCount > 0) {
         final stepPrompt = _routeSteps.isNotEmpty
             ? ' ${_routeSteps.first.instruction}'
             : '';
         if (_travelMode == OsrmTravelMode.bike) {
           _tts.speak(
-            'Motorcycle navigation started. Caution: $activePotholeCount reported pothole${activePotholeCount == 1 ? '' : 's'} on your route. Ride carefully.$stepPrompt',
+            'Motorcycle navigation started. $defectPhrase on your route. Ride carefully.$stepPrompt',
           );
         } else {
           _tts.speak(
-            'Navigation started. Caution: $activePotholeCount reported pothole${activePotholeCount == 1 ? '' : 's'} on your route.$stepPrompt',
+            'Navigation started. $defectPhrase on your route.$stepPrompt',
           );
         }
       } else {
@@ -15134,7 +14791,7 @@ class MapScreenState extends State<MapScreen>
             ? ' ${_routeSteps.first.instruction}'
             : '';
         _tts.speak(
-          'Navigation started. No reported potholes along your route.$stepPrompt',
+          'Navigation started. No reported road defects along your route.$stepPrompt',
         );
       }
     }
@@ -15143,7 +14800,7 @@ class MapScreenState extends State<MapScreen>
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
-        backgroundColor: activePotholeCount > 0
+        backgroundColor: defectCount > 0
             ? const Color(0xFFDC2626)
             : const Color(0xFF0F5132),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
@@ -15151,7 +14808,7 @@ class MapScreenState extends State<MapScreen>
         content: Row(
           children: [
             Icon(
-              activePotholeCount > 0
+              defectCount > 0
                   ? Icons.warning_amber_rounded
                   : Icons.check_circle_rounded,
               color: Colors.white,
@@ -15160,9 +14817,9 @@ class MapScreenState extends State<MapScreen>
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                activePotholeCount > 0
-                    ? 'Route Alert: $activePotholeCount reported pothole${activePotholeCount == 1 ? '' : 's'} on this route. Drive carefully.'
-                    : 'No reported potholes along this route.',
+                defectCount > 0
+                    ? 'Route Alert: $defectPhrase on this route. Drive carefully.'
+                    : 'No reported road defects along this route.',
                 style: const TextStyle(
                   fontWeight: FontWeight.w700,
                   fontSize: 13,
@@ -15247,9 +14904,8 @@ class MapScreenState extends State<MapScreen>
               : AppDesign.brandWash(isDark))
         : AppDesign.sunken(isDark);
 
-    final String hazardLabel = hazards == 0
-        ? 'No reported potholes'
-        : '$hazards reported pothole${hazards == 1 ? '' : 's'}';
+    final defectCount = _roadDefectCount(hazards, compOption?.summary);
+    final hazardLabel = _roadDefectPhrase(defectCount);
     final String viaText = compOption?.viaSummary?.isNotEmpty == true
         ? compOption!.viaSummary!
         : _routeViaSummary(idx);
@@ -15418,11 +15074,11 @@ class MapScreenState extends State<MapScreen>
                               child: Row(
                                 children: [
                                   Icon(
-                                    hazards == 0
+                                    defectCount == 0
                                         ? Icons.verified_user_rounded
                                         : Icons.warning_amber_rounded,
                                     size: 13,
-                                    color: hazards == 0 ? safeFg : warnFg,
+                                    color: defectCount == 0 ? safeFg : warnFg,
                                   ),
                                   const SizedBox(width: 4),
                                   Flexible(
@@ -15434,7 +15090,9 @@ class MapScreenState extends State<MapScreen>
                                         TextStyle(
                                           fontSize: 11.5,
                                           fontWeight: FontWeight.w700,
-                                          color: hazards == 0 ? safeFg : warnFg,
+                                          color: defectCount == 0
+                                              ? safeFg
+                                              : warnFg,
                                         ),
                                       ),
                                     ),
@@ -15646,9 +15304,10 @@ class MapScreenState extends State<MapScreen>
                                           opt.summary.distanceMeters,
                                       potholeCount: potholes,
                                     );
-                                    final String potholeText = potholes == 0
-                                        ? 'No reported potholes'
-                                        : '$potholes reported pothole${potholes == 1 ? '' : 's'}';
+                                    final defectCount = _roadDefectCount(
+                                      potholes,
+                                      opt.summary,
+                                    );
                                     return Container(
                                       margin: EdgeInsets.only(
                                         bottom: i < options.length - 1 ? 10 : 0,
@@ -15868,7 +15527,7 @@ class MapScreenState extends State<MapScreen>
                                                               .start,
                                                       children: [
                                                         Text(
-                                                          'Reported potholes',
+                                                          'Route defects',
                                                           style: TextStyle(
                                                             color:
                                                                 AppDesign.textMuted(
@@ -15880,25 +15539,25 @@ class MapScreenState extends State<MapScreen>
                                                           ),
                                                         ),
                                                         Text(
-                                                          potholeText,
+                                                          _roadDefectPhrase(
+                                                            defectCount,
+                                                          ),
                                                           maxLines: 1,
                                                           overflow: TextOverflow
                                                               .ellipsis,
-                                                          style:
-                                                              AppDesign.tabular(
-                                                                TextStyle(
-                                                                  color:
-                                                                      potholes ==
-                                                                          0
-                                                                      ? safeFg
-                                                                      : warnFg,
-                                                                  fontSize:
-                                                                      13.5,
-                                                                  fontWeight:
-                                                                      FontWeight
-                                                                          .w800,
-                                                                ),
-                                                              ),
+                                                          style: AppDesign.tabular(
+                                                            TextStyle(
+                                                              color:
+                                                                  defectCount ==
+                                                                      0
+                                                                  ? safeFg
+                                                                  : warnFg,
+                                                              fontSize: 13.5,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w800,
+                                                            ),
+                                                          ),
                                                         ),
                                                       ],
                                                     ),
@@ -15935,13 +15594,13 @@ class MapScreenState extends State<MapScreen>
                                                   ),
                                                 ),
                                               ],
-                                              if (opt
-                                                      .summary
-                                                      .totalOtherDefectsCount >
-                                                  0) ...[
+                                              if (defectCount > 0) ...[
                                                 const SizedBox(height: 4),
                                                 Text(
-                                                  'Other road defects: ${opt.summary.otherDefectsSummary}',
+                                                  _roadDefectBreakdown(
+                                                    potholes,
+                                                    opt.summary,
+                                                  ),
                                                   style: TextStyle(
                                                     color:
                                                         AppDesign.textSecondary(
@@ -16103,12 +15762,15 @@ class MapScreenState extends State<MapScreen>
 
     final String subtitleText = _routePoints.isEmpty
         ? (activePotholeCount == 0
-              ? 'Pothole radar active'
+              ? 'Road defect alerts active'
               : '$activePotholeCount nearby hazards')
         : '$formattedDist · $clockStr';
 
-    final int remainingPotholes =
-        _navHazardState?.remainingPotholeCount ?? activePotholeCount;
+    final totalAlertLocations =
+        _navHazardState?.totalRoutePotholeCount ??
+        _roadDefectCount(activePotholeCount, _activeRouteIndex?.summary);
+    final remainingDefects =
+        _navHazardState?.remainingPotholeCount ?? totalAlertLocations;
 
     return GestureDetector(
       key: _drivingBottomSheetGuideKey,
@@ -16126,12 +15788,7 @@ class MapScreenState extends State<MapScreen>
         decoration: BoxDecoration(
           color: sheetBg,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          border: Border(
-            top: BorderSide(
-              color: sheetBorder,
-              width: 1.0,
-            ),
-          ),
+          border: Border(top: BorderSide(color: sheetBorder, width: 1.0)),
           boxShadow: [
             BoxShadow(
               color: isDark ? Colors.black54 : Colors.black12,
@@ -16324,9 +15981,9 @@ class MapScreenState extends State<MapScreen>
                                 ),
                                 decoration: BoxDecoration(
                                   color: _travelMode == item.mode
-                                      ? const Color(0xFF00B8FF).withValues(
-                                          alpha: 0.16,
-                                        )
+                                      ? const Color(
+                                          0xFF00B8FF,
+                                        ).withValues(alpha: 0.16)
                                       : cardInnerBg,
                                   borderRadius: BorderRadius.circular(14),
                                   border: Border.all(
@@ -16426,11 +16083,11 @@ class MapScreenState extends State<MapScreen>
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
                               Icon(
-                                activePotholeCount == 0
+                                remainingDefects == 0
                                     ? Icons.verified_user_rounded
                                     : Icons.warning_amber_rounded,
                                 size: 15,
-                                color: activePotholeCount == 0
+                                color: remainingDefects == 0
                                     ? (isDark
                                           ? const Color(0xFF34D399)
                                           : const Color(0xFF059669))
@@ -16441,15 +16098,15 @@ class MapScreenState extends State<MapScreen>
                               const SizedBox(width: 6),
                               Flexible(
                                 child: Text(
-                                  activePotholeCount == 0
+                                  remainingDefects == 0
                                       ? 'Clear ahead'
-                                      : '$remainingPotholes ahead · $activePotholeCount total',
+                                      : '$remainingDefects ahead · $totalAlertLocations total',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w700,
-                                    color: activePotholeCount == 0
+                                    color: remainingDefects == 0
                                         ? (isDark
                                               ? const Color(0xFF34D399)
                                               : const Color(0xFF059669))
@@ -16474,10 +16131,8 @@ class MapScreenState extends State<MapScreen>
                         child: ListView.separated(
                           shrinkWrap: true,
                           itemCount: _routeSteps.length,
-                          separatorBuilder: (_, _) => Divider(
-                            height: 1,
-                            color: sheetBorder,
-                          ),
+                          separatorBuilder: (_, _) =>
+                              Divider(height: 1, color: sheetBorder),
                           itemBuilder: (_, i) {
                             final step = _routeSteps[i];
                             return ListTile(
@@ -16602,13 +16257,19 @@ class MapScreenState extends State<MapScreen>
       widget.reportsLastUpdatedAt,
       isUsingCached: usingSavedData,
     );
-    final int remainingPotholes =
-        _navHazardState?.remainingPotholeCount ?? activePotholeCount;
-    final String routeSummaryLine = activePotholeCount == 0
-        ? '$formattedDist · $formattedDur · No reported potholes along this route'
-        : (activeSummary != null
-              ? activeSummary.formattedSummaryLine(formattedEta: formattedDur)
-              : '$formattedDist · $formattedDur · $activePotholeCount reported pothole${activePotholeCount == 1 ? '' : 's'}');
+    final totalAlertLocations =
+        _navHazardState?.totalRoutePotholeCount ??
+        _roadDefectCount(activePotholeCount, _activeRouteIndex?.summary);
+    final remainingDefects =
+        _navHazardState?.remainingPotholeCount ?? totalAlertLocations;
+    final int defectCount = _roadDefectCount(activePotholeCount, activeSummary);
+    final String routeMetrics = _hasUsableDrivingRoute
+        ? '$formattedDist · $formattedDur'
+        : _isRouting
+        ? 'Calculating route…'
+        : 'Route unavailable';
+    final String routeSummaryLine =
+        '$routeMetrics · ${_roadDefectPhrase(defectCount)}';
     final bool showNoBetterRouteNote =
         _hasEvaluatedFewerPotholes &&
         !_isSearchingAlternatives &&
@@ -16651,14 +16312,16 @@ class MapScreenState extends State<MapScreen>
                 size: 20,
               ),
               const SizedBox(width: 8),
-              Flexible(
+              Expanded(
                 child: Text(
-                  routeSummaryLine,
-                  maxLines: 1,
+                  _hasUsableDrivingRoute
+                      ? '$routeMetrics\n${_roadDefectPhrase(defectCount)}'
+                      : routeMetrics,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: AppDesign.tabular(
                     TextStyle(
-                      color: activePotholeCount == 0
+                      color: defectCount == 0
                           ? safeFg
                           : AppDesign.textPrimary(isDark),
                       fontSize: 13,
@@ -16670,8 +16333,9 @@ class MapScreenState extends State<MapScreen>
               const SizedBox(width: 8),
               if (!_isNavigating)
                 ElevatedButton(
-                  onPressed: () =>
-                      _startTurnByTurnNavigation(activePotholeCount),
+                  onPressed: _hasUsableDrivingRoute
+                      ? () => _startTurnByTurnNavigation(activePotholeCount)
+                      : null,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: primaryBlue,
                     foregroundColor: Colors.white,
@@ -16702,7 +16366,10 @@ class MapScreenState extends State<MapScreen>
                   size: 22,
                   color: AppDesign.textSecondary(isDark),
                 ),
-                onPressed: () => _setRouteSheetExpanded(false),
+                onPressed: () => setState(() {
+                  _isRouteDockMinimized = false;
+                  _isRouteSheetExpanded = false;
+                }),
                 tooltip: 'Expand route info',
               ),
             ],
@@ -16891,9 +16558,9 @@ class MapScreenState extends State<MapScreen>
                             ),
                           ),
                         ),
-                      if (_isNavigating && activePotholeCount > 0)
+                      if (_isNavigating && totalAlertLocations > 0)
                         Text(
-                          '$remainingPotholes ahead · $activePotholeCount total',
+                          '$remainingDefects ahead · $totalAlertLocations total',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: AppDesign.tabular(
@@ -16913,7 +16580,7 @@ class MapScreenState extends State<MapScreen>
                     overflow: TextOverflow.ellipsis,
                     style: AppDesign.tabular(
                       TextStyle(
-                        color: activePotholeCount == 0
+                        color: defectCount == 0
                             ? safeFg
                             : AppDesign.textPrimary(isDark),
                         fontSize: 13.5,
@@ -16933,13 +16600,10 @@ class MapScreenState extends State<MapScreen>
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  if (activeSummary != null &&
-                      activeSummary.totalOtherDefectsCount > 0) ...[
+                  if (defectCount > 0) ...[
                     const SizedBox(height: 2),
                     Text(
-                      'Other defects along route: ${activeSummary.otherDefectsSummary}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      _roadDefectBreakdown(activePotholeCount, activeSummary),
                       style: TextStyle(
                         color: AppDesign.textMuted(isDark),
                         fontSize: 10.5,
@@ -17002,8 +16666,9 @@ class MapScreenState extends State<MapScreen>
                   label: 'Start driving navigation',
                   child: ElevatedButton.icon(
                     key: _routeStartDrivingGuideKey,
-                    onPressed: () =>
-                        _startTurnByTurnNavigation(activePotholeCount),
+                    onPressed: _hasUsableDrivingRoute
+                        ? () => _startTurnByTurnNavigation(activePotholeCount)
+                        : null,
                     icon: const Icon(Icons.navigation_rounded, size: 16),
                     label: const Text(
                       'Start driving',
@@ -17255,6 +16920,7 @@ class MapScreenState extends State<MapScreen>
         }
       },
       child: AnimatedContainer(
+        key: const ValueKey('route-details-dock'),
         duration: const Duration(milliseconds: 250),
         curve: Curves.easeOutCubic,
         padding: const EdgeInsets.fromLTRB(14, 6, 14, 12),
@@ -18443,10 +18109,7 @@ class MapScreenState extends State<MapScreen>
             decoration: BoxDecoration(
               color: AppDesign.surface(isDark),
               borderRadius: BorderRadius.circular(26),
-              border: Border.all(
-                color: AppDesign.border(isDark),
-                width: 1.2,
-              ),
+              border: Border.all(color: AppDesign.border(isDark), width: 1.2),
               boxShadow: const [
                 BoxShadow(
                   color: Colors.black26,
@@ -18581,9 +18244,8 @@ class MapScreenState extends State<MapScreen>
                       visualDensity: VisualDensity.compact,
                       materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       selected: _pendingMarkerDefect == cls.name,
-                      onSelected: (_) => setState(
-                        () => _pendingMarkerDefect = cls.name,
-                      ),
+                      onSelected: (_) =>
+                          setState(() => _pendingMarkerDefect = cls.name),
                     ),
                 ],
               ),
@@ -18850,129 +18512,4 @@ class VisionConePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
-}
-
-class _PulsingAlertFrame extends StatefulWidget {
-  final bool active;
-  final BorderRadius borderRadius;
-  final Color baseColor;
-  final Color glowColor;
-  final Color idleBorderColor;
-  final double idleBorderWidth;
-  final BoxShadow idleShadow;
-  final Widget child;
-
-  const _PulsingAlertFrame({
-    required this.active,
-    required this.borderRadius,
-    required this.baseColor,
-    required this.glowColor,
-    required this.idleBorderColor,
-    required this.idleBorderWidth,
-    required this.idleShadow,
-    required this.child,
-  });
-
-  @override
-  State<_PulsingAlertFrame> createState() => _PulsingAlertFrameState();
-}
-
-class _PulsingAlertFrameState extends State<_PulsingAlertFrame>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 800),
-  );
-  late final Animation<double> _pulse = CurvedAnimation(
-    parent: _controller,
-    curve: Curves.easeInOut,
-  );
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.active) _controller.repeat(reverse: true);
-  }
-
-  @override
-  void didUpdateWidget(covariant _PulsingAlertFrame oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.active != oldWidget.active) {
-      if (widget.active) {
-        _controller.repeat(reverse: true);
-      } else {
-        _controller.stop();
-        _controller.value = 0.0;
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (!widget.active) {
-      return AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-        decoration: BoxDecoration(
-          color: widget.baseColor,
-          borderRadius: widget.borderRadius,
-          border: Border.all(
-            color: widget.idleBorderColor,
-            width: widget.idleBorderWidth,
-          ),
-          boxShadow: [widget.idleShadow],
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: widget.child,
-      );
-    }
-
-    return AnimatedBuilder(
-      animation: _pulse,
-      builder: (context, child) {
-        final double t = _pulse.value;
-        final bool isDark = widget.baseColor.computeLuminance() < 0.35;
-        return Container(
-          decoration: BoxDecoration(
-            color: widget.baseColor,
-            borderRadius: widget.borderRadius,
-            border: Border.all(
-              color: widget.glowColor.withValues(alpha: 0.65 + 0.35 * t),
-              width: 2.0 + 0.8 * t,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.14),
-                blurRadius: 12,
-                offset: const Offset(0, 4),
-              ),
-              BoxShadow(
-                color: widget.glowColor.withValues(
-                  alpha: (isDark ? 0.55 : 0.48) + 0.35 * t,
-                ),
-                blurRadius: 10 + 10 * t,
-                spreadRadius: 1.5 + 2.5 * t,
-              ),
-              BoxShadow(
-                color: widget.glowColor.withValues(
-                  alpha: (isDark ? 0.35 : 0.28) + 0.30 * t,
-                ),
-                blurRadius: 24 + 18 * t,
-                spreadRadius: 3.0 + 4.5 * t,
-              ),
-            ],
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: child,
-        );
-      },
-      child: widget.child,
-    );
-  }
 }

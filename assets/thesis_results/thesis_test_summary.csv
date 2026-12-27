@@ -1,0 +1,6 @@
+Class ID,Class Name,GT_Instances,Precision_at_MaxF1,Recall_at_MaxF1,F1_at_MaxF1,mAP@0.50,mAP@0.50:0.95
+0,Pothole (DPWH Code 01),362,0.7577,0.6911,0.7229,0.7597,0.4011
+1,Alligator crack (DPWH Code 02),142,0.8767,0.8511,0.8637,0.9019,0.582
+2,Longitudinal crack (DPWH Code 12),203,0.7649,0.8473,0.804,0.8344,0.4966
+3,Transverse crack (DPWH Code 12),176,0.8286,0.858,0.843,0.887,0.5403
+ALL,OVERALL (Macro Average),883,0.807,0.8119,0.8084,0.8458,0.505

@@ -97,3 +97,27 @@ List<Map<String, dynamic>> filterModelDetections(
   }
   return accepted;
 }
+
+/// Serializes one validated scanner detection for a new report.
+Map<String, dynamic> reportDetection(
+  Map<String, dynamic> det,
+  double frameArea,
+) {
+  final cls = DpwhStandards.activeClassForDetection(det)!;
+  final box = det['box'] as List;
+  return {
+    'classId': cls.classId,
+    'className': cls.name,
+    'rawTag': cls.rawLabel,
+    'dpwhCode': cls.code,
+    'defectType': cls.name,
+    'severity': DpwhStandards.evaluateSeverity(det, frameArea),
+    'confidence': (box[4] as num).toDouble(),
+    'responseTime': cls.responseTime,
+    'correctiveMeasure': cls.correctiveMeasure,
+    'unit': cls.unit,
+    'box': [
+      for (final coordinate in box.take(4)) (coordinate as num).toDouble(),
+    ],
+  };
+}

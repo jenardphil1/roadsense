@@ -1,3 +1,5 @@
+import 'report_status.dart';
+import 'repair_photos.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -61,6 +63,38 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
+  // A new stream on every rebuild causes redundant snapshots, particularly
+  // while typing a filter or updating scanner state.
+  String? _profileUid;
+  Stream<DocumentSnapshot>? _profileStream;
+
+  Stream<DocumentSnapshot> _profileFor(String uid) {
+    if (_profileUid != uid) {
+      _profileUid = uid;
+      _profileStream = FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
+          .snapshots();
+    }
+    return _profileStream!;
+  }
+
+  String? _reportsUid;
+  Stream<List<CloudReportRecord>>? _personalReports;
+
+  Stream<List<CloudReportRecord>> _reportsFor(String uid) {
+    if (_reportsUid != uid) {
+      _reportsUid = uid;
+      _personalReports = CloudService.instance
+          .streamUserPotholes(uid)
+          .map(
+            (snapshot) =>
+                snapshot.docs.map(CloudReportRecord.fromSnapshot).toList(),
+          );
+    }
+    return _personalReports!;
+  }
+
   final _formKey = GlobalKey<FormState>();
   late TextEditingController _firstNameController;
   late TextEditingController _lastNameController;
@@ -296,11 +330,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
-  Future<void> _confirmAndSendPasswordReset(
-    BuildContext context,
-    String email,
-    bool isDark,
-  ) async {
+  Future<void> _confirmAndSendPasswordReset(String email, bool isDark) async {
     if (email.trim().isEmpty) return;
     final bool? confirmed = await showDialog<bool>(
       context: context,
@@ -450,7 +480,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _showEditReportDialog(
-    BuildContext context,
     String docId,
     Map<String, dynamic> data,
   ) async {
@@ -1162,10 +1191,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     },
                   )
                 : StreamBuilder<DocumentSnapshot>(
-                    stream: FirebaseFirestore.instance
-                        .collection('users')
-                        .doc(user!.uid)
-                        .snapshots(),
+                    stream: _profileFor(user!.uid),
                     builder: (context, userDocSnapshot) {
                       final userData =
                           userDocSnapshot.data?.data()
@@ -1825,11 +1851,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       : Icon(Icons.chevron_right_rounded, color: subtextColor),
                   onTap: _isSendingReset
                       ? null
-                      : () => _confirmAndSendPasswordReset(
-                          context,
-                          email,
-                          isDark,
-                        ),
+                      : () => _confirmAndSendPasswordReset(email, isDark),
                 ),
               ],
               Divider(color: cardBorder, height: 1),
@@ -1869,14 +1891,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     required Color cardBg,
     required Color cardBorder,
   }) {
-    final Stream<List<CloudReportRecord>> cloudStream =
-        widget.userReportsStreamOverride ??
-        CloudService.instance
-            .streamUserPotholes(uid)
-            .map(
-              (snapshot) =>
-                  snapshot.docs.map(CloudReportRecord.fromSnapshot).toList(),
-            );
+    final cloudStream = widget.userReportsStreamOverride ?? _reportsFor(uid);
 
     return StreamBuilder<List<CloudReportRecord>>(
       stream: cloudStream,
@@ -2269,6 +2284,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         ('local', 'On Device (${merged.localQueuedCount})'),
                       ('pending', 'Pending Review'),
                       ('approved', 'Approved Live'),
+                      ('fixed', 'Fixed'),
                       ('rejected', 'Rejected'),
                     ]) ...[
                       ChoiceChip(
@@ -2720,8 +2736,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final imageUrl = data['imageUrl'] as String? ?? '';
     final lat = (data['latitude'] as num?)?.toDouble() ?? 0.0;
     final lng = (data['longitude'] as num?)?.toDouble() ?? 0.0;
-    final status = (data['status'] as String? ?? 'pending').toLowerCase();
-    final isApproved = status == 'approved';
+    final status = reportStatus(data);
+    final canEdit = status == 'pending';
     final defectName = DpwhStandards.reportDefectName(data);
     final cls = DpwhStandards.classify(defectName);
     final count = (data['potholeCount'] as num?)?.toInt() ?? 1;
@@ -2830,7 +2846,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   }
                 },
               ),
-              if (!isApproved) ...[
+              if (canEdit) ...[
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(
                     minimumSize: const Size(88, 48),
@@ -2840,8 +2856,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   ),
                   icon: const Icon(Icons.edit_note_rounded, size: 17),
                   label: const Text('Edit'),
-                  onPressed: () =>
-                      _showEditReportDialog(context, item.id, data),
+                  onPressed: () => _showEditReportDialog(item.id, data),
                 ),
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(
@@ -2965,7 +2980,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final isDark = AppSettings.instance.isDarkMode;
     final textColor = AppDesign.textPrimary(isDark);
     final subtextColor = AppDesign.textSecondary(isDark);
-    final status = (data['status'] as String? ?? 'pending').toLowerCase();
+    final status = reportStatus(data);
     final isApproved = localRecord == null && status == 'approved';
     final imageUrl =
         localRecord?.uploadedImageUrl ?? (data['imageUrl'] as String? ?? '');
@@ -3166,6 +3181,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           ),
                           const SizedBox(height: 14),
                         ],
+                        if (status == 'fixed')
+                          RepairPhotosButton(
+                            photos: RepairPhotos.fromMap(data),
+                            original: imageUrl,
+                          ),
                         Wrap(
                           spacing: 8,
                           runSpacing: 8,
@@ -3187,7 +3207,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           ],
                         ),
                         const SizedBox(height: 12),
-                        MobileReportLifecycleBanner(activeStage: stageIndex),
+                        if (status != 'fixed')
+                          MobileReportLifecycleBanner(activeStage: stageIndex),
                         const SizedBox(height: 10),
                         Text(
                           localRecord != null
@@ -3200,6 +3221,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                     : 'Saved on this device (${localRecord.syncState.label}). Will upload for admin review when ready.')
                               : isApproved
                               ? 'Approved by admin and visible on the public road hazard map.'
+                              : status == 'fixed'
+                              ? 'Repaired. This report is no longer a live road hazard.'
                               : status == 'rejected'
                               ? 'Not approved for public display.'
                               : 'Submitted and saved under Pending Review until an administrator approves it.',

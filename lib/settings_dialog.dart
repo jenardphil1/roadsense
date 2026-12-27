@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'app_settings.dart';
+import 'data_saver.dart';
+import 'pothole_notifier.dart';
 import 'app_design.dart';
 import 'mobile_components.dart';
 import 'onboarding_screen.dart';
@@ -682,6 +684,23 @@ class _WebSettingsDialogState extends State<WebSettingsDialog> {
         ),
 
         const SizedBox(height: 26),
+        ValueListenableBuilder<bool>(
+          valueListenable: DataSaver.instance,
+          builder: (context, enabled, _) => Material(
+            type: MaterialType.transparency,
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: enabled,
+              onChanged: DataSaver.instance.setEnabled,
+              secondary: Icon(Icons.data_saver_on_rounded, color: accentColor),
+              title: const Text('Data Saver'),
+              subtitle: const Text(
+                'Load fewer map tiles and use one place search service while typing.',
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
         _buildSubhead('GIS CARTOGRAPHY STYLE'),
         const SizedBox(height: 10),
 
@@ -1685,53 +1704,43 @@ class _MobileSettingsSheetState extends State<MobileSettingsSheet> {
                                 ],
                               ),
                               Divider(color: borderColor, height: 20),
-                              Row(
-                                children: [
-                                  Icon(
-                                    Icons.view_in_ar_rounded,
-                                    color: accentColor,
-                                    size: 22,
+                              ValueListenableBuilder<bool>(
+                                valueListenable: DataSaver.instance,
+                                builder: (context, enabled, _) => Material(
+                                  type: MaterialType.transparency,
+                                  child: SwitchListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  value: enabled,
+                                  onChanged: DataSaver.instance.setEnabled,
+                                  secondary: Icon(Icons.data_saver_on_rounded, color: accentColor),
+                                  title: const Text('Data Saver', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                                  subtitle: Text('Compress uploads, load fewer map tiles and retry queued reports less often.',
+                                    style: TextStyle(fontSize: 12, color: subtextColor)),
                                   ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          '3D Vector Map (MapLibre)',
-                                          style: TextStyle(
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w600,
-                                            color: textColor,
-                                          ),
-                                        ),
-                                        Text(
-                                          'GPU-accelerated 3D buildings & dark vector tiles (off = Raster fallback)',
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: subtextColor,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  ValueListenableBuilder<bool>(
-                                    valueListenable:
-                                        settings.useVectorMapNotifier,
-                                    builder: (context, useVector, _) {
-                                      return Switch(
-                                        value: useVector,
-                                        activeTrackColor: accentColor,
-                                        onChanged: (val) {
-                                          settings.useVectorMapNotifier.value =
-                                              val;
-                                          widget.onSettingsChanged?.call();
-                                        },
-                                      );
+                                ),
+                              ),
+                              Divider(color: borderColor, height: 20),
+                              ValueListenableBuilder<bool>(
+                                valueListenable: PotholeNotifier.instance.approvalAlerts,
+                                builder: (context, enabled, _) => Material(
+                                  type: MaterialType.transparency,
+                                  child: SwitchListTile(
+                                    contentPadding: EdgeInsets.zero,
+                                    value: enabled,
+                                    onChanged: (value) async {
+                                      final granted = await PotholeNotifier.instance.setApprovalAlerts(value);
+                                      if (!granted && context.mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          const SnackBar(content: Text('Allow notifications in your phone settings. In-app alerts stay on.')),
+                                        );
+                                      }
                                     },
+                                    secondary: Icon(Icons.notifications_outlined, color: accentColor),
+                                    title: const Text('Approval notifications', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                                    subtitle: Text('Also notify this phone when reports are approved while the app is in the background.',
+                                      style: TextStyle(fontSize: 12, color: subtextColor)),
                                   ),
-                                ],
+                                ),
                               ),
                               Divider(color: borderColor, height: 20),
                               Row(

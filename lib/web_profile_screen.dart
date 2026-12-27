@@ -1,3 +1,5 @@
+import 'report_status.dart';
+import 'repair_photos.dart';
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -46,6 +48,34 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
+  // A new stream on every rebuild causes redundant snapshots, particularly
+  // while typing a filter or updating scanner state.
+  String? _profileUid;
+  Stream<DocumentSnapshot>? _profileStream;
+
+  Stream<DocumentSnapshot> _profileFor(String uid) {
+    if (_profileUid != uid) {
+      _profileUid = uid;
+      _profileStream = FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
+          .snapshots();
+    }
+    return _profileStream!;
+  }
+
+  (String, int)? _reportSource;
+  Stream<QuerySnapshot>? _personalReports;
+
+  Stream<QuerySnapshot> _reportsFor(String uid) {
+    final source = (uid, _streamRetryNonce);
+    if (_reportSource != source) {
+      _reportSource = source;
+      _personalReports = CloudService.instance.streamUserPotholes(uid);
+    }
+    return _personalReports!;
+  }
+
   static const int _reportsPerPage = 20;
 
   final _formKey = GlobalKey<FormState>();
@@ -651,6 +681,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final defectClass =
         DpwhStandards.classForReport(data) ??
         DpwhStandards.classifyByCode(dpwhCode);
+    final maintenance = DpwhStandards.maintenanceForReport(data, defectClass);
     DateTime ts = DateTime.now();
     final rawTs = data['timestamp'];
     if (rawTs is Timestamp) {
@@ -663,20 +694,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
       docId: doc.id,
       location: LatLng(lat, lng),
       imageUrl: (data['imageUrl'] as String? ?? '').trim(),
+      repairPhotos: RepairPhotos.fromMap(data),
       timestamp: ts,
-      status: (data['status'] as String? ?? 'pending').trim().toLowerCase(),
+      status: reportStatus(data),
       severity: (data['overallSeverity'] as String? ?? 'medium')
           .trim()
           .toLowerCase(),
       potholeCount: (data['potholeCount'] as num?)?.toInt() ?? 1,
       primaryDefect: DpwhStandards.reportDefectName(data),
       primaryDpwhCode: dpwhCode,
-      responseTime:
-          (data['responseTime'] as String? ?? defectClass.responseTime).trim(),
-      correctiveMeasure:
-          (data['correctiveMeasure'] as String? ??
-                  defectClass.correctiveMeasure)
-              .trim(),
+      responseTime: maintenance.responseTime,
+      correctiveMeasure: maintenance.correctiveMeasure,
       barangay: (data['barangay'] as String? ?? '').trim(),
       city: (data['city'] as String? ?? '').trim(),
       province: (data['province'] as String? ?? '').trim(),
@@ -769,10 +797,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   ),
                 ),
           body: StreamBuilder<DocumentSnapshot>(
-            stream: FirebaseFirestore.instance
-                .collection('users')
-                .doc(user.uid)
-                .snapshots(),
+            stream: _profileFor(user.uid),
             builder: (context, userDocSnapshot) {
               final userData =
                   userDocSnapshot.data?.data() as Map<String, dynamic>? ??
@@ -1512,7 +1537,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final theme = Theme.of(context);
     return StreamBuilder<QuerySnapshot>(
       key: ValueKey('user_reports_$_streamRetryNonce'),
-      stream: CloudService.instance.streamUserPotholes(uid),
+      stream: _reportsFor(uid),
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return WebCard(
@@ -1561,6 +1586,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
           switch (item.normalizedStatus) {
             case 'approved':
               approvedCount++;
+            case 'fixed':
+              break;
             case 'rejected':
               rejectedCount++;
             default:
@@ -1732,6 +1759,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           'all',
                           'pending',
                           'approved',
+                          'fixed',
                           'rejected',
                         ])
                           ChoiceChip(
@@ -1963,12 +1991,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final theme = Theme.of(context);
     final status = item.normalizedStatus;
     final canModify = status == 'pending';
-    final statusTone = status == 'approved'
-        ? StatusTone.approved
-        : (status == 'rejected' ? StatusTone.rejected : StatusTone.pending);
-    final statusLabel = status == 'approved'
-        ? 'Approved Live'
-        : (status == 'rejected' ? 'Rejected' : 'Pending Review');
+    final statusTone = WebDesign.toneOf(status);
+    final statusLabel = switch (status) {
+      'approved' => 'Approved Live',
+      'fixed' => 'Fixed',
+      'rejected' => 'Rejected',
+      _ => 'Pending Review',
+    };
     final conf = item.peakModelConfidence;
 
     final thumb = InkWell(
@@ -2043,6 +2072,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
             style: theme.textTheme.bodySmall?.copyWith(
               color: WebDesign.statusStyle(StatusTone.rejected, isDark).fg,
             ),
+          ),
+        ] else if (status == 'fixed') ...[
+          const SizedBox(height: WebDesign.space1),
+          Text(
+            'Repaired · No longer a live hazard.',
+            style: theme.textTheme.bodySmall,
+          ),
+          RepairPhotosButton(
+            photos: item.repairPhotos,
+            original: item.imageUrl,
           ),
         ] else if (status == 'approved') ...[
           const SizedBox(height: WebDesign.space1),

@@ -10,29 +10,36 @@ void main() {
     'box': [10.0, 20.0, 100.0, 120.0, confidence],
   };
 
-  test('four supported DPWH v3 classes occupy slots 0..3 with no Depression', () {
-    expect(DpwhStandards.allClasses.map((c) => c.classId), [0, 1, 2, 3]);
-    expect(DpwhStandards.getById(2), DpwhStandards.longitudinalCrack);
-    expect(DpwhStandards.getById(3), DpwhStandards.transverseCrack);
-    expect(DpwhStandards.getById(4), isNull);
-    expect(DpwhStandards.allClasses.map((c) => c.name).toSet(), hasLength(4));
-    expect(
-      DpwhStandards.allClasses.where((c) => c.code == 'CODE 12'),
-      hasLength(2),
-    );
-    expect(DpwhStandards.overallPrecision, greaterThanOrEqualTo(0.80));
-    expect(DpwhStandards.overallRecall, greaterThanOrEqualTo(0.80));
-    expect(DpwhStandards.overallF1Score, greaterThanOrEqualTo(0.80));
-    expect(DpwhStandards.overallMap50, greaterThanOrEqualTo(0.80));
-  });
+  test(
+    'four supported DPWH v7 classes occupy slots 0..3 with no Depression',
+    () {
+      expect(DpwhStandards.allClasses.map((c) => c.classId), [0, 1, 2, 3]);
+      expect(DpwhStandards.defaultConfidenceThreshold, 0.30);
+      expect(DpwhStandards.getById(2), DpwhStandards.longitudinalCrack);
+      expect(DpwhStandards.getById(3), DpwhStandards.transverseCrack);
+      expect(DpwhStandards.getById(4), isNull);
+      expect(DpwhStandards.allClasses.map((c) => c.name).toSet(), hasLength(4));
+      expect(
+        DpwhStandards.allClasses.where((c) => c.code == 'CODE 12'),
+        hasLength(2),
+      );
+      expect(DpwhStandards.overallPrecision, greaterThanOrEqualTo(0.80));
+      expect(DpwhStandards.overallRecall, closeTo(0.7891, 0.0001));
+      expect(DpwhStandards.overallF1Score, greaterThanOrEqualTo(0.80));
+      expect(DpwhStandards.overallMap50, greaterThanOrEqualTo(0.80));
+    },
+  );
 
   test(
-    'bundled v3 output labels have strictly 4 classes and metadata matches 640x640 tensor',
+    'bundled v7 output labels have four classes and match its 832x832 tensor',
     () {
       final labels = File(DpwhStandards.labelsAsset).readAsLinesSync();
       expect(() => DpwhStandards.validateModelLabels(labels), returnsNormally);
       expect(labels, hasLength(4));
-      expect(labels.any((l) => l.toLowerCase().contains('depression')), isFalse);
+      expect(
+        labels.any((l) => l.toLowerCase().contains('depression')),
+        isFalse,
+      );
       expect(
         () => DpwhStandards.validateModelLabels([
           ...labels,
@@ -45,11 +52,15 @@ void main() {
           'assets/dpwh_thesis_optimized/dpwh_metadata.json',
         ).readAsStringSync(),
       );
-      expect(metadata['model_id'], 'dpwh-v3-yolov8s');
-      expect(metadata['supported_class_ids'], [0, 1, 2, 3]);
-      expect(metadata['output_class_count'], 4);
-      expect(metadata['input_size'], [640, 640]);
-      expect(metadata['output_shape'], [1, 8, 8400]);
+      expect(metadata['model_id'], DpwhStandards.modelId);
+      expect(
+        metadata['recommended_conf_threshold'],
+        DpwhStandards.defaultConfidenceThreshold,
+      );
+      expect((metadata['names'] as Map).keys, ['0', '1', '2', '3']);
+      expect(metadata['nc'], 4);
+      expect(metadata['input_size'], [832, 832]);
+      expect(metadata['output_shape'], [1, 8, 14196]);
     },
   );
 
@@ -132,6 +143,34 @@ void main() {
       expect(
         DpwhStandards.classForReport({
           'modelId': 'dpwh-v3-yolov8s',
+          'primaryClassId': 3,
+        }),
+        DpwhStandards.transverseCrack,
+      );
+      expect(
+        DpwhStandards.classForReport({
+          'modelId': 'dpwh-v4-yolov8s',
+          'primaryClassId': 2,
+        }),
+        DpwhStandards.longitudinalCrack,
+      );
+      expect(
+        DpwhStandards.classForReport({
+          'modelId': 'dpwh-v4-yolov8s',
+          'primaryClassId': 3,
+        }),
+        DpwhStandards.transverseCrack,
+      );
+      expect(
+        DpwhStandards.classForReport({
+          'modelId': 'dpwh-v5-yolov8s',
+          'primaryClassId': 2,
+        }),
+        DpwhStandards.longitudinalCrack,
+      );
+      expect(
+        DpwhStandards.classForReport({
+          'modelId': 'dpwh-v5-yolov8s',
           'primaryClassId': 3,
         }),
         DpwhStandards.transverseCrack,

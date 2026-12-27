@@ -78,27 +78,27 @@ class DpwhDefectClass {
 class DpwhStandards {
   DpwhStandards._();
 
-  // Model Specs & Speed Benchmark from speed_benchmark.txt (DPWH v3 YOLOv8s)
+  // Model Specs & Speed Benchmark (DPWH v7 High-Res 832 YOLOv8s)
   static const String modelName = 'YOLOv8s (DPWH Road Defect Detector)';
-  static const String modelId = 'dpwh-v3-yolov8s';
+  static const String modelId = 'dpwh-v7-yolov8s-832';
   static const String modelAsset =
       'assets/dpwh_thesis_optimized/best_float16.tflite';
   static const String fallbackModelAsset = modelAsset;
   static const String labelsAsset = 'assets/dpwh_thesis_optimized/labels.txt';
-  static const String inputResolution = '640 x 640';
-  static const int inputSize = 640;
-  static const double defaultConfidenceThreshold = 0.25;
+  static const String inputResolution = '832 x 832';
+  static const int inputSize = 832;
+  static const double defaultConfidenceThreshold = 0.30;
   static const double avgLatencyMs = 17.15;
   static const double latencyStdMs = 0.0;
   static const double throughputFps = 58.3;
   static const bool isRealtimeCapable = true;
 
-  // Global Evaluation Metrics from thesis_test_summary.csv (DPWH v3 YOLOv8s)
-  static const double overallPrecision = 0.8070;
-  static const double overallRecall = 0.8119;
-  static const double overallF1Score = 0.8084;
-  static const double overallMap50 = 0.8458;
-  static const double overallMap50_95 = 0.5050;
+  // Global Evaluation Metrics from dpwh_v7_832_yolov8s_832_metadata.json (test_metrics_full_v6)
+  static const double overallPrecision = 0.8630;
+  static const double overallRecall = 0.7891;
+  static const double overallF1Score = 0.8244;
+  static const double overallMap50 = 0.8522;
+  static const double overallMap50_95 = 0.5900;
 
   // Okabe-Ito Colorblind-Safe Palette
   static const Color potholeColor = Color(0xFFD55E00); // Vermillion
@@ -112,6 +112,11 @@ class DpwhStandards {
     0xFF1E293B,
   ); // Neutral navy (never a class color)
 
+  // Department Order 47, s. 2024, table 4.1 and appendix A-9.
+  // https://www.dpwh.gov.ph/dpwh/sites/default/files/issuances/do_047_s2024.pdf
+  static const _threeWorkingDays = '3 working days';
+  static const _crackSealing = 'Seal the crack with asphalt sealant.';
+
   // 1. Class 0: Pothole (DPWH Code 01)
   static const DpwhDefectClass pothole = DpwhDefectClass(
     classId: 0,
@@ -120,7 +125,7 @@ class DpwhStandards {
     code: 'CODE 01',
     color: potholeColor,
     glyphDescription: 'filled irregular blob with jagged inner outline',
-    responseTime: '3 Days',
+    responseTime: _threeWorkingDays,
     correctiveMeasure:
         'Bituminous premix (hot) or penetration patching; add base material if needed.',
     unit: 'sq.m.',
@@ -139,7 +144,7 @@ class DpwhStandards {
     code: 'CODE 02',
     color: alligatorColor,
     glyphDescription: 'closed cell-grid (3x3 mesh) outline',
-    responseTime: '3 Days',
+    responseTime: _threeWorkingDays,
     correctiveMeasure:
         'Bituminous premix (hot) or penetration patching of affected area.',
     unit: 'sq.m.',
@@ -150,7 +155,7 @@ class DpwhStandards {
     map50_95: 0.5820,
   );
 
-  // Legacy historical class (removed from DPWH v3 model outputs)
+  // Legacy historical class (removed from current 4-class model outputs)
   static const DpwhDefectClass depression = DpwhDefectClass(
     classId: -2,
     name: 'Depression',
@@ -177,9 +182,8 @@ class DpwhStandards {
     code: 'CODE 12',
     color: longitudinalColor,
     glyphDescription: 'vertical dashed line',
-    responseTime: 'Routine maintenance / sealing',
-    correctiveMeasure:
-        'Crack sealing with hot or cold applied elastomeric sealant.',
+    responseTime: _threeWorkingDays,
+    correctiveMeasure: _crackSealing,
     unit: 'l.m.',
     precision: 0.7649,
     recall: 0.8473,
@@ -196,9 +200,8 @@ class DpwhStandards {
     code: 'CODE 12',
     color: transverseColor,
     glyphDescription: 'horizontal dashed line',
-    responseTime: 'Routine maintenance / sealing',
-    correctiveMeasure:
-        'Crack sealing with hot or cold applied elastomeric sealant.',
+    responseTime: _threeWorkingDays,
+    correctiveMeasure: _crackSealing,
     unit: 'l.m.',
     precision: 0.8286,
     recall: 0.8580,
@@ -347,7 +350,10 @@ class DpwhStandards {
       if (modelId == 'dpwh-v2-optimized') {
         return _getLegacyV2ById(intId);
       }
-      if (modelId.startsWith('dpwh-v3')) {
+      if (modelId.startsWith('dpwh-v3') ||
+          modelId.startsWith('dpwh-v4') ||
+          modelId.startsWith('dpwh-v5') ||
+          modelId.startsWith('dpwh-v6')) {
         return getById(intId);
       }
       // Reports without an explicit modelId use legacy slot 4/Code 05 slot 2 if present.
@@ -379,9 +385,34 @@ class DpwhStandards {
   static String reportDefectName(Map<String, dynamic> report) {
     final cls = classForReport(report);
     if (cls != null) return cls.name;
-    if (report['primaryDpwhCode'] == 'CODE 12')
+    if (report['primaryDpwhCode'] == 'CODE 12') {
       return 'Crack (orientation not recorded)';
+    }
     return report['primaryDefect'] as String? ?? 'Unclassified road defect';
+  }
+
+  static ({String responseTime, String correctiveMeasure}) maintenanceForReport(
+    Map<String, dynamic> report,
+    DpwhDefectClass? defectClass,
+  ) {
+    // Older crack reports carry a snapshot of the previous recommendation.
+    if (defectClass?.code == 'CODE 12' ||
+        (defectClass == null && report['primaryDpwhCode'] == 'CODE 12')) {
+      return (responseTime: _threeWorkingDays, correctiveMeasure: _crackSealing);
+    }
+    final time = (report['responseTime'] as String?)?.trim() ?? '';
+    final treatment = (report['correctiveMeasure'] as String?)?.trim() ?? '';
+    final hasLegacyTime =
+        time.toLowerCase() == '3 days' &&
+        defectClass?.responseTime == _threeWorkingDays;
+    return (
+      responseTime: time.isEmpty || hasLegacyTime
+          ? defectClass?.responseTime ?? 'Not specified'
+          : time,
+      correctiveMeasure: treatment.isEmpty
+          ? defectClass?.correctiveMeasure ?? 'Assess on inspection'
+          : treatment,
+    );
   }
 
   static Map<int, int> countSupportedReports(
@@ -581,49 +612,6 @@ class DpwhStandards {
     final classes = extractDetectionClassNames(detections);
     if (classes.isNotEmpty) return classes;
     return <String>[classify(fallbackPrimaryDefect).name];
-  }
-
-  /// Remaps Longitudinal <-> Transverse crack tags when the camera perspective
-  /// is rotated 90° relative to the road axis (e.g., scanning from the side of
-  /// the road). Pothole and Alligator Crack are orientation-invariant.
-  static String remapCrackTagForPerspective(
-    String rawTag, {
-    required bool swapLongitudinalTransverse,
-  }) {
-    if (!swapLongitudinalTransverse) return rawTag;
-    final DpwhDefectClass? cls = tryClassify(rawTag);
-    if (cls == null) return rawTag;
-    if (cls.classId == longitudinalCrack.classId) {
-      return transverseCrack.name;
-    }
-    if (cls.classId == transverseCrack.classId) {
-      return longitudinalCrack.name;
-    }
-    return rawTag;
-  }
-
-  /// Returns a fresh list of detections with Longitudinal <-> Transverse crack
-  /// tags remapped when [swapLongitudinalTransverse] is true.
-  static List<Map<String, dynamic>> remapDetectionsForPerspective(
-    List<Map<String, dynamic>> detections, {
-    required bool swapLongitudinalTransverse,
-  }) {
-    if (!swapLongitudinalTransverse || detections.isEmpty) {
-      return detections;
-    }
-    return detections
-        .map((det) {
-          final copy = Map<String, dynamic>.from(det);
-          final rawTag = copy['tag']?.toString();
-          if (rawTag != null && rawTag.isNotEmpty) {
-            copy['tag'] = remapCrackTagForPerspective(
-              rawTag,
-              swapLongitudinalTransverse: true,
-            );
-          }
-          return copy;
-        })
-        .toList(growable: false);
   }
 
   @Deprecated('Use getCodeColor() instead')

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -12,6 +12,35 @@ import 'app_design.dart';
 import 'mobile_components.dart';
 import 'email_verification_client.dart';
 import 'email_verification_view.dart';
+
+@visibleForTesting
+({String title, String message})? authMethodNotice(
+  String code, {
+  required bool attemptedGoogle,
+}) {
+  return switch (code) {
+    'email-already-in-use' when !attemptedGoogle => (
+      title: 'Email already registered',
+      message:
+          'If you registered with Google, select Continue with Google. '
+          'If you registered with email and password, go to Sign In.',
+    ),
+    'invalid-credential' || 'wrong-password' || 'user-not-found'
+        when !attemptedGoogle => (
+      title: 'Couldn’t sign in with email and password',
+      message:
+          'Check your email and password, or use Forgot Password? to reset it. '
+          'If you registered with Google, select Continue with Google.',
+    ),
+    'account-exists-with-different-credential' when attemptedGoogle => (
+      title: 'Use your original sign-in method',
+      message:
+          'This email is registered with a different sign-in method. '
+          'If you registered with email and password, enter those details below.',
+    ),
+    _ => null,
+  };
+}
 
 /// State-of-the-Art Enterprise Auth Portal for RoadSense GIS & Hazard Platform
 class AuthScreen extends StatefulWidget {
@@ -152,6 +181,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   }
 
   final _formKey = GlobalKey<FormState>();
+  final _authErrorKey = GlobalKey();
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmPasswordController = TextEditingController();
@@ -159,6 +189,25 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   final _lastNameController = TextEditingController();
 
   final MapController _authMapController = MapController();
+
+  static const List<LatLng> _poblacionBoundary = <LatLng>[
+    LatLng(14.8226, 120.9562),
+    LatLng(14.8238, 120.9576),
+    LatLng(14.8234, 120.9598),
+    LatLng(14.8244, 120.9624),
+    LatLng(14.8247, 120.9652),
+    LatLng(14.8226, 120.9660),
+    LatLng(14.8194, 120.9667),
+    LatLng(14.8178, 120.9662),
+    LatLng(14.8164, 120.9648),
+    LatLng(14.8142, 120.9634),
+    LatLng(14.8134, 120.9605),
+    LatLng(14.8148, 120.9588),
+    LatLng(14.8172, 120.9572),
+    LatLng(14.8195, 120.9554),
+    LatLng(14.8214, 120.9558),
+    LatLng(14.8226, 120.9562),
+  ];
 
   @override
   void dispose() {
@@ -183,8 +232,8 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
         FlutterMap(
           mapController: _authMapController,
           options: MapOptions(
-            initialCenter: const LatLng(14.9152, 120.8229),
-            initialZoom: 14.5,
+            initialCenter: const LatLng(14.8192, 120.9608),
+            initialZoom: 15.0,
             minZoom: 5,
             maxZoom: 19,
             interactionOptions: const InteractionOptions(
@@ -198,6 +247,30 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
               tileDisplay: const TileDisplay.fadeIn(
                 duration: Duration(milliseconds: 150),
               ),
+            ),
+            PolygonLayer(
+              polygons: [
+                Polygon(
+                  points: _poblacionBoundary,
+                  color: const Color(0x0ADC2626),
+                  borderStrokeWidth: 0,
+                ),
+              ],
+            ),
+            PolylineLayer(
+              polylines: [
+                Polyline(
+                  points: _poblacionBoundary,
+                  color: const Color(0x26EF4444),
+                  strokeWidth: 7.0,
+                ),
+                Polyline(
+                  points: _poblacionBoundary,
+                  color: const Color(0xCCDC2626),
+                  strokeWidth: 2.2,
+                  pattern: const StrokePattern.dotted(spacingFactor: 2.2),
+                ),
+              ],
             ),
             const MarkerLayer(markers: []),
           ],
@@ -422,125 +495,48 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       widget.onAuthSuccess();
     } on FirebaseAuthException catch (e) {
       if (mounted) {
-        if (e.code == 'email-already-in-use') {
-          final registeredEmail = _emailController.text.trim();
-          await showDialog(
+        final notice = authMethodNotice(e.code, attemptedGoogle: false);
+        if (e.code == 'email-already-in-use' && notice != null) {
+          final switchToSignIn = await showDialog<bool>(
             context: context,
             builder: (ctx) => AlertDialog(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(20),
-              ),
-              title: const Row(
-                children: [
-                  Icon(
-                    Icons.mark_email_read_rounded,
-                    color: Color(0xFFDC2626),
-                    size: 24,
-                  ),
-                  SizedBox(width: 10),
-                  Text(
-                    'Email Already Registered',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF0F172A),
-                    ),
-                  ),
-                ],
-              ),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'An official RoadSense account is already registered under this email address:',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: Color(0xFF475569),
-                      height: 1.4,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFEF2F2),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xFFFCA5A5)),
-                    ),
-                    child: Text(
-                      registeredEmail,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF991B1B),
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'Would you like to switch to Sign In to access your account?',
-                    style: TextStyle(fontSize: 13, color: Color(0xFF475569)),
-                  ),
-                ],
-              ),
+              scrollable: true,
+              title: Text(notice.title),
+              content: Text(notice.message),
               actions: [
                 TextButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text(
-                    'Cancel',
-                    style: TextStyle(color: Color(0xFF64748B)),
-                  ),
+                  child: const Text('Back'),
                 ),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppDesign.brand,
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                  ),
-                  onPressed: () {
-                    Navigator.of(ctx).pop();
-                    _switchAuthMode(false);
-                  },
-                  child: const Text(
-                    'Switch to Sign In',
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('Go to Sign In'),
                 ),
               ],
             ),
           );
+          if (mounted && switchToSignIn == true) _switchAuthMode(false);
+          return;
+        }
+        if (notice != null) {
+          _showAuthMethodNotice(notice);
           return;
         }
 
-        String title = 'Incorrect Email or Password';
+        String title = 'Authentication Error';
         String message =
-            'The email address or password you entered is incorrect. Please check your credentials and try again.';
+            e.message ??
+            'An error occurred during authentication. Please try again.';
         if (e.code == 'operation-not-allowed') {
           title = 'Authentication Disabled';
           message =
               'Email/Password authentication is disabled in Firebase Console.';
-        } else if (e.code == 'invalid-credential' ||
-            e.code == 'wrong-password' ||
-            e.code == 'user-not-found' ||
-            e.code == 'invalid-email') {
-          title = 'Incorrect Email or Password';
-          message =
-              'The email address or password you entered is incorrect. Please check your credentials and try again.';
+        } else if (e.code == 'invalid-email') {
+          title = 'Invalid email address';
+          message = 'Enter a valid email address and try again.';
         } else if (e.code == 'weak-password') {
           title = 'Password Security Standard';
           message = 'Password must be at least 8 characters long.';
-        } else {
-          title = 'Authentication Error';
-          message =
-              e.message ??
-              'An error occurred during authentication. Please try again.';
         }
         setState(() {
           _errorTitle = title;
@@ -569,8 +565,32 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
         widget.onAuthSuccess();
       }
     } catch (e) {
-      debugPrint('Redirect result check error: $e');
+      if (mounted && !_showGoogleAccountNotice(e)) {
+        debugPrint('Redirect result check error: $e');
+      }
     }
+  }
+
+  bool _showGoogleAccountNotice(Object error) {
+    if (error is! FirebaseAuthException) return false;
+    final notice = authMethodNotice(error.code, attemptedGoogle: true);
+    if (notice == null) return false;
+    _switchAuthMode(false);
+    _showAuthMethodNotice(notice);
+    return true;
+  }
+
+  void _showAuthMethodNotice(({String title, String message}) notice) {
+    setState(() {
+      _errorTitle = notice.title;
+      _errorMessage = notice.message;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final noticeContext = _authErrorKey.currentContext;
+      if (noticeContext != null) {
+        unawaited(Scrollable.ensureVisible(noticeContext));
+      }
+    });
   }
 
   Future<void> _submitGoogleAuth() async {
@@ -584,11 +604,11 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       final cred = await CloudService.instance.signInWithGoogle(
         rememberMe: _rememberMe,
       );
-      if (cred != null) {
+      if (cred != null && mounted) {
         widget.onAuthSuccess();
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && !_showGoogleAccountNotice(e)) {
         String title = 'Google Sign-In Notice';
         String message = 'Unable to complete Google Sign-In. Please try again.';
         if (e is FirebaseAuthException) {
@@ -640,7 +660,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
 
     return Scaffold(
       backgroundColor: scaffoldBg,
-      body: isDesktop
+      body: (isDesktop && (!_isMapExploreMode || _showVerificationView))
           ? SafeArea(
               child: Row(
                 children: [
@@ -695,13 +715,17 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                       const SizedBox(height: 8),
                       _buildAuthMapButton(
                         icon: Icons.my_location_rounded,
-                        tooltip: 'Recenter Sector Bulacan',
+                        tooltip: 'Recenter Brgy. Poblacion',
                         isDark: isDark,
                         onTap: () {
                           try {
-                            _authMapController.move(
-                              const LatLng(14.9152, 120.8229),
-                              14.5,
+                            _authMapController.fitCamera(
+                              CameraFit.bounds(
+                                bounds: LatLngBounds.fromPoints(
+                                  _poblacionBoundary,
+                                ),
+                                padding: const EdgeInsets.all(64),
+                              ),
                             );
                           } catch (_) {}
                         },
@@ -883,8 +907,8 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
         FlutterMap(
           mapController: _authMapController,
           options: MapOptions(
-            initialCenter: const LatLng(14.9152, 120.8229),
-            initialZoom: 14.5,
+            initialCenter: const LatLng(14.8192, 120.9608),
+            initialZoom: 15.0,
             minZoom: 5,
             maxZoom: 19,
             interactionOptions: const InteractionOptions(
@@ -898,6 +922,30 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
               tileDisplay: const TileDisplay.fadeIn(
                 duration: Duration(milliseconds: 150),
               ),
+            ),
+            PolygonLayer(
+              polygons: [
+                Polygon(
+                  points: _poblacionBoundary,
+                  color: const Color(0x0ADC2626),
+                  borderStrokeWidth: 0,
+                ),
+              ],
+            ),
+            PolylineLayer(
+              polylines: [
+                Polyline(
+                  points: _poblacionBoundary,
+                  color: const Color(0x26EF4444),
+                  strokeWidth: 7.0,
+                ),
+                Polyline(
+                  points: _poblacionBoundary,
+                  color: const Color(0xCCDC2626),
+                  strokeWidth: 2.2,
+                  pattern: const StrokePattern.dotted(spacingFactor: 2.2),
+                ),
+              ],
             ),
             const MarkerLayer(markers: []),
           ],
@@ -966,93 +1014,138 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
           ),
         ),
 
-        // Bottom-left Telemetry HUD card
-        Positioned(
-          left: 24,
-          bottom: 24,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(16),
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-              child: Container(
-                width: 320,
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: chipBg,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: chipBorder),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: isDark ? 0.40 : 0.10,
+        // Top-right Explore Map button (so landscape users can enter guest map)
+        if (!_showVerificationView)
+          Positioned(
+            top: 20,
+            right: 20,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: () => setState(() => _isMapExploreMode = true),
+                borderRadius: BorderRadius.circular(24),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: chipBg,
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(color: chipBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.explore_outlined,
+                        color: AppDesign.accent(isDark),
+                        size: 16,
                       ),
-                      blurRadius: 20,
-                      offset: const Offset(0, 6),
-                    ),
-                  ],
+                      const SizedBox(width: 6),
+                      Text(
+                        'Explore Map',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: primaryText,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Row(
-                          children: [
-                            Icon(
-                              Icons.sensors_rounded,
-                              color: AppDesign.accent(isDark),
-                              size: 16,
+              ),
+            ),
+          ),
+
+        // Bottom-left Telemetry HUD card (hidden when keyboard shrinks landscape height)
+        if (MediaQuery.viewInsetsOf(context).bottom == 0)
+          Positioned(
+            left: 24,
+            bottom: 24,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Container(
+                  width: 320,
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: chipBg,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: chipBorder),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: isDark ? 0.40 : 0.10,
+                        ),
+                        blurRadius: 20,
+                        offset: const Offset(0, 6),
+                      ),
+                    ],
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.sensors_rounded,
+                                color: AppDesign.accent(isDark),
+                                size: 16,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'BRGY. POBLACION',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.8,
+                                  color: primaryText,
+                                ),
+                              ),
+                            ],
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 3,
                             ),
-                            const SizedBox(width: 6),
-                            Text(
-                              'SECTOR BULACAN',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 0.8,
-                                color: primaryText,
+                            decoration: BoxDecoration(
+                              color: AppDesign.brandWash(isDark),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: AppDesign.brandBorder(isDark),
+                                width: 0.8,
                               ),
                             ),
-                          ],
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppDesign.brandWash(isDark),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: AppDesign.brandBorder(isDark),
-                              width: 0.8,
+                            child: Text(
+                              'SANTA MARIA',
+                              style: TextStyle(
+                                fontSize: 9,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.6,
+                                color: AppDesign.accent(isDark),
+                              ),
                             ),
                           ),
-                          child: Text(
-                            'DPWH STD',
-                            style: TextStyle(
-                              fontSize: 9,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.6,
-                              color: AppDesign.accent(isDark),
-                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          _telemetryMetric(
+                            'HAZARDS',
+                            'Sign in',
+                            const Color(0xFFEF4444),
+                            isDark,
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        _telemetryMetric(
-                          'HAZARDS',
-                          'Sign in to view',
-                          const Color(0xFFEF4444),
-                          isDark,
-                        ),
                         const SizedBox(width: 8),
                         _telemetryMetric(
                           'AI ENGINE',
@@ -1125,13 +1218,15 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
               const SizedBox(height: 8),
               _buildAuthMapButton(
                 icon: Icons.my_location_rounded,
-                tooltip: 'Recenter Sector Bulacan',
+                tooltip: 'Recenter Brgy. Poblacion',
                 isDark: isDark,
                 onTap: () {
                   try {
-                    _authMapController.move(
-                      const LatLng(14.9152, 120.8229),
-                      14.5,
+                    _authMapController.fitCamera(
+                      CameraFit.bounds(
+                        bounds: LatLngBounds.fromPoints(_poblacionBoundary),
+                        padding: const EdgeInsets.all(64),
+                      ),
                     );
                   } catch (_) {}
                 },
@@ -1676,6 +1771,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
             if (_errorMessage != null) ...[
               const SizedBox(height: 14),
               Container(
+                key: _authErrorKey,
                 width: double.infinity,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 14,
@@ -1716,15 +1812,18 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                             ),
                           ),
                           const SizedBox(height: 2),
-                          Text(
-                            _errorMessage!,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: isDark
-                                  ? const Color(0xFFFCA5A5)
-                                  : const Color(0xFFB91C1C),
-                              height: 1.35,
-                              fontWeight: FontWeight.w500,
+                          Semantics(
+                            liveRegion: true,
+                            child: Text(
+                              _errorMessage!,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: isDark
+                                    ? const Color(0xFFFCA5A5)
+                                    : const Color(0xFFB91C1C),
+                                height: 1.35,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
                           ),
                         ],
@@ -1893,7 +1992,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
               child: FadeTransition(
                 opacity: _modeAnimation,
                 child: Padding(
-                  padding: const EdgeInsets.only(bottom: 14),
+                  padding: const EdgeInsets.only(top: 8, bottom: 14),
                   child: Row(
                     children: [
                       Expanded(
@@ -2163,7 +2262,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              'A 6-digit verification code will be sent to your email address immediately after registration.',
+                              'A verification link will be sent to your email address immediately after registration.',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: AppDesign.accent(isDark),

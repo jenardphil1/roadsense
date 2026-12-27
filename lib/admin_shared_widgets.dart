@@ -14,7 +14,11 @@ import 'web_design.dart';
 /// Downloads UTF-8 CSV content via an in-memory browser Blob link.
 void downloadAdminCsvFile(String csvContent, String filename) {
   final bytes = utf8.encode('\uFEFF$csvContent');
-  final blob = html.Blob([bytes], 'text/csv;charset=utf-8');
+  downloadAdminFile(bytes, filename, 'text/csv;charset=utf-8');
+}
+
+void downloadAdminFile(List<int> bytes, String filename, String mimeType) {
+  final blob = html.Blob([bytes], mimeType);
   final url = html.Url.createObjectUrlFromBlob(blob);
   html.AnchorElement(href: url)
     ..setAttribute('download', filename)
@@ -69,6 +73,7 @@ class AdminStatusBadge extends StatelessWidget {
     final tone = switch (status) {
       AdminReportStatus.approved => StatusTone.approved,
       AdminReportStatus.rejected => StatusTone.rejected,
+      AdminReportStatus.fixed || AdminReportStatus.merged => StatusTone.info,
       AdminReportStatus.deleted => StatusTone.neutral,
       AdminReportStatus.pending => StatusTone.pending,
     };
@@ -795,6 +800,64 @@ class _AdminEditReportDialogState extends State<_AdminEditReportDialog> {
           onPressed: (_defectName == null || _saving) ? null : _save,
         ),
       ],
+    );
+  }
+}
+
+/// Shared responsive layout tokens so all Admin sections share uniform
+/// mobile/desktop padding, card insets, and section spacing.
+class AdminLayout {
+  static const double compactBreakpoint = 720.0;
+
+  static bool isShortLandscape(Size size) =>
+      size.width > size.height && size.height < 560;
+
+  static bool isCompact(double width) => width < compactBreakpoint;
+
+  static EdgeInsets pagePadding(double width) =>
+      isCompact(width) ? const EdgeInsets.all(12) : WebDesign.pageInsets(width);
+
+  static EdgeInsets cardPadding(double width) => isCompact(width)
+      ? const EdgeInsets.all(14)
+      : const EdgeInsets.all(WebDesign.space5);
+
+  static double sectionGap(double width) =>
+      isCompact(width) ? 12.0 : WebDesign.space5;
+}
+
+/// Renders filter chips as a single horizontally scrollable row on compact
+/// Android screens, and a clean multi-line Wrap on desktop.
+class AdminHorizontalFilterStrip extends StatelessWidget {
+  final bool isCompact;
+  final List<Widget> children;
+
+  const AdminHorizontalFilterStrip({
+    super.key,
+    required this.isCompact,
+    required this.children,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (children.isEmpty) return const SizedBox.shrink();
+    if (isCompact) {
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (var i = 0; i < children.length; i++) ...[
+              children[i],
+              if (i < children.length - 1) const SizedBox(width: 8),
+            ],
+          ],
+        ),
+      );
+    }
+    return Wrap(
+      spacing: WebDesign.space2,
+      runSpacing: WebDesign.space2,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: children,
     );
   }
 }

@@ -1,0 +1,4 @@
+Pothole (DPWH Code 01)
+Alligator crack (DPWH Code 02)
+Longitudinal crack (DPWH Code 12)
+Transverse crack (DPWH Code 12)

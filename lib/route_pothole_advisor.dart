@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:latlong2/latlong.dart';
 
 import 'dpwh_standards.dart';
+import 'gps_accuracy.dart';
 
 /// Documents and configures the spatial corridor around a road-following
 /// route polyline used when counting eligible pothole reports.
@@ -191,6 +192,17 @@ class RouteHazardInput {
 
   /// True when the report itself is a Pothole OR its individual `detections`
   /// list contains at least one Pothole detection.
+  String get alertDefectName =>
+      containsPotholeClass ? DpwhStandards.pothole.name : normalizedDefectLabel;
+
+  bool get supportsProximityAlert {
+    if (containsPotholeClass) return true;
+    final labels = nonPotholeDefectLabels;
+    return DpwhStandards.modelOutputClasses.any(
+      (defect) => labels.contains(defect.name),
+    );
+  }
+
   bool get containsPotholeClass {
     if (isPotholeClass) return true;
     final list = detectedDefects;
@@ -424,8 +436,9 @@ class RouteHazardSummary {
   }
 
   String get potholePhrase {
-    if (distinctPotholeCount == 0)
+    if (distinctPotholeCount == 0) {
       return 'No reported potholes along this route';
+    }
     return '$distinctPotholeCount reported '
         '${distinctPotholeCount == 1 ? 'pothole' : 'potholes'}';
   }
@@ -465,6 +478,8 @@ class PrecomputedRouteIndex {
   final List<String> segmentRoadNames;
   final RouteBoundingBox boundingBox;
   final RouteHazardSummary summary;
+  final Set<Object> matchedHazardKeys;
+  final List<RouteHazardEncounter> defectEncounters;
 
   const PrecomputedRouteIndex({
     required this.routeIndex,
@@ -474,6 +489,8 @@ class PrecomputedRouteIndex {
     required this.segmentRoadNames,
     required this.boundingBox,
     required this.summary,
+    this.matchedHazardKeys = const {},
+    this.defectEncounters = const [],
   });
 
   double get totalLengthMeters =>
@@ -537,6 +554,7 @@ class PrecomputedRouteIndex {
         <String, List<RouteHazardEncounter>>{};
     final Map<String, Set<String>> otherDefectKeysByType =
         <String, Set<String>>{};
+    final matchedHazardKeys = <Object>{};
 
     for (int hIdx = 0; hIdx < hazards.length; hIdx++) {
       final h = hazards[hIdx];
@@ -558,6 +576,7 @@ class PrecomputedRouteIndex {
           );
 
       if (matches.passEncounters.isEmpty) continue;
+      matchedHazardKeys.add(h.reportId ?? h.rawLocation ?? h.location);
 
       if (h.containsPotholeClass) {
         distinctPotholeKeys.add(canonicalKey);
@@ -566,13 +585,18 @@ class PrecomputedRouteIndex {
           prevCount,
           h.resolvedPotholeDetectionCount,
         );
+      }
+      if (h.supportsProximityAlert) {
+        final encounterKey = h.containsPotholeClass
+            ? canonicalKey
+            : '$canonicalKey:${h.alertDefectName}';
         final List<RouteHazardEncounter> passList = encountersByCanonical
-            .putIfAbsent(canonicalKey, () => <RouteHazardEncounter>[]);
+            .putIfAbsent(encounterKey, () => <RouteHazardEncounter>[]);
         for (final m in matches.passEncounters) {
           final cand = RouteHazardEncounter(
             encounterId:
-                '$canonicalKey@${m.segmentIndex}:${m.chainDistanceMeters.round()}',
-            canonicalKey: canonicalKey,
+                '$encounterKey@${m.segmentIndex}:${m.chainDistanceMeters.round()}',
+            canonicalKey: encounterKey,
             hazard: h,
             segmentIndex: m.segmentIndex,
             chainDistanceMeters: m.chainDistanceMeters,
@@ -609,12 +633,16 @@ class PrecomputedRouteIndex {
       }
     }
 
-    final List<RouteHazardEncounter> encounters = encountersByCanonical.values
+    final List<RouteHazardEncounter> defectEncounters = encountersByCanonical
+        .values
         .expand((list) => list)
         .toList();
-    encounters.sort(
+    defectEncounters.sort(
       (a, b) => a.chainDistanceMeters.compareTo(b.chainDistanceMeters),
     );
+    final encounters = defectEncounters
+        .where((encounter) => encounter.hazard.containsPotholeClass)
+        .toList(growable: false);
     final int matchedWithRoadVerifyCount = encounters
         .where((e) => e.roadMatched)
         .length;
@@ -648,6 +676,8 @@ class PrecomputedRouteIndex {
       segmentBearingsDeg: bearings,
       segmentRoadNames: segRoadNames,
       boundingBox: box,
+      matchedHazardKeys: Set.unmodifiable(matchedHazardKeys),
+      defectEncounters: List.unmodifiable(defectEncounters),
       summary: RouteHazardSummary(
         routeIndex: routeIndex,
         distanceMeters: actualLength,
@@ -878,7 +908,14 @@ class NavigationHazardTracker {
   final Set<String> _passedEncounterIds = <String>{};
   final Set<String> _alertedEncounterIds = <String>{};
 
-  NavigationHazardTracker(this._index);
+  final bool includeAllDefects;
+
+  NavigationHazardTracker(this._index, {this.includeAllDefects = false});
+
+  List<RouteHazardEncounter> _encounters(PrecomputedRouteIndex index) =>
+      includeAllDefects
+      ? index.defectEncounters
+      : index.summary.potholeEncounters;
 
   PrecomputedRouteIndex get index => _index;
 
@@ -910,7 +947,7 @@ class NavigationHazardTracker {
         preserveProgress ?? _sameRouteGeometry(_index.points, nextIndex.points);
     if (retainProgress && _hasLock) {
       final prevEncountersById = <String, RouteHazardEncounter>{
-        for (final e in _index.summary.potholeEncounters) e.encounterId: e,
+        for (final e in _encounters(_index)) e.encounterId: e,
       };
       final List<({String canonicalKey, double chainMeters})> prevPassedMeta = [
         for (final id in _passedEncounterIds)
@@ -921,7 +958,7 @@ class NavigationHazardTracker {
             ),
       ];
       final Set<String> nextPassed = <String>{};
-      for (final e in nextIndex.summary.potholeEncounters) {
+      for (final e in _encounters(nextIndex)) {
         if (_passedEncounterIds.contains(e.encounterId) ||
             prevPassedMeta.any(
               (m) =>
@@ -971,8 +1008,10 @@ class NavigationHazardTracker {
     double offRouteThresholdMeters = RouteCorridorConfig.defaultOffRouteMeters,
     DateTime? now,
   }) {
-    final int totalCount = _index.summary.distinctPotholeCount;
-    final int totalEncounters = _index.summary.potholeEncounters.length;
+    final int totalCount = includeAllDefects
+        ? _encounters(_index).map((e) => e.canonicalKey).toSet().length
+        : _index.summary.distinctPotholeCount;
+    final int totalEncounters = _encounters(_index).length;
     if (position == null) {
       return NavigationHazardState(
         status: NavigationHazardStatus.waitingForLocation,
@@ -987,9 +1026,9 @@ class NavigationHazardTracker {
 
     final DateTime evalNow = now ?? DateTime.now();
     final DateTime fixTime = timestamp ?? evalNow;
-    final bool isStale = evalNow.difference(fixTime).inSeconds > 15;
+    final bool isStale = evalNow.difference(fixTime) > gpsFreshness;
     final double accuracy = gpsAccuracyMeters ?? 10.0;
-    final bool isLowAcc = isStale || accuracy > 35.0;
+    final bool isLowAcc = isStale || accuracy > gpsWarningMeters;
 
     if (_index.points.length < 2) {
       return NavigationHazardState(
@@ -1082,15 +1121,13 @@ class NavigationHazardTracker {
       15.0,
       math.min(28.0, accuracy * 0.6),
     );
-    for (final e in _index.summary.potholeEncounters) {
+    for (final e in _encounters(_index)) {
       if (_smoothedChainMeters - e.chainDistanceMeters > passHysteresis) {
         _passedEncounterIds.add(e.encounterId);
       }
     }
 
-    final List<RouteHazardEncounter> remainingEncounters = _index
-        .summary
-        .potholeEncounters
+    final List<RouteHazardEncounter> remainingEncounters = _encounters(_index)
         .where(
           (e) =>
               !_passedEncounterIds.contains(e.encounterId) &&
@@ -1153,7 +1190,7 @@ class NavigationHazardTracker {
   }
 
   int _countUnpassedRemainingDistinct() {
-    return _index.summary.potholeEncounters
+    return _encounters(_index)
         .where((e) => !_passedEncounterIds.contains(e.encounterId))
         .map((e) => e.canonicalKey)
         .toSet()
@@ -1161,9 +1198,9 @@ class NavigationHazardTracker {
   }
 
   int _countUnpassedRemainingEncounters() {
-    return _index.summary.potholeEncounters
-        .where((e) => !_passedEncounterIds.contains(e.encounterId))
-        .length;
+    return _encounters(
+      _index,
+    ).where((e) => !_passedEncounterIds.contains(e.encounterId)).length;
   }
 
   _PolylineProjection _projectWithContinuity({
@@ -1585,8 +1622,77 @@ class RoutePotholeAdvisor {
     return distance.clamp(90.0, 500.0);
   }
 
+  /// Deduplicates and orders defect names consistently (`Pothole` first).
+  static List<String> _orderedUniqueDefects(Iterable<String> defectNames) {
+    const priority = <String, int>{
+      'pothole': 0,
+      'alligator crack': 1,
+      'longitudinal crack': 2,
+      'transverse crack': 3,
+    };
+    final byKey = <String, String>{};
+    for (final raw in defectNames) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) continue;
+      final cls = DpwhStandards.tryClassify(trimmed);
+      final canonical = cls?.name ?? trimmed;
+      final key = canonical.toLowerCase();
+      byKey.putIfAbsent(key, () => canonical);
+    }
+    final list = byKey.values.toList(growable: false);
+    list.sort((a, b) {
+      final pa = priority[a.toLowerCase()] ?? 99;
+      final pb = priority[b.toLowerCase()] ?? 99;
+      if (pa != pb) return pa.compareTo(pb);
+      return a.compareTo(b);
+    });
+    return list;
+  }
+
+  /// Formats one or more co-located road defects for UI or spoken prompts.
+  static String formatCombinedDefectNames(
+    Iterable<String> defectNames, {
+    bool forSpeech = false,
+  }) {
+    final items = _orderedUniqueDefects(defectNames);
+    if (items.isEmpty) return forSpeech ? 'road defect' : 'Road defect';
+    if (items.length == 1) {
+      return forSpeech ? items.first.toLowerCase() : items.first;
+    }
+    if (items.length == 2) {
+      return forSpeech
+          ? '${items[0].toLowerCase()} and ${items[1].toLowerCase()}'
+          : '${items[0]} & ${items[1]}';
+    }
+    return forSpeech
+        ? '${items[0].toLowerCase()}, ${items[1].toLowerCase()}, and other road defects'
+        : '${items[0]}, ${items[1]} & ${items.length - 2} more';
+  }
+
+  /// Formats a natural spoken proximity alert when hazards are within the
+  /// immediate proximity circle (never saying an exact meter count like "10 m").
+  static String formatProximityVoiceAnnouncement(Iterable<String> defectNames) {
+    final items = _orderedUniqueDefects(defectNames);
+    if (items.isEmpty) {
+      return 'Caution! Road defect is in your proximity. Slow down.';
+    }
+    if (items.length == 1) {
+      return 'Caution! ${items.first} is in your proximity. Slow down.';
+    }
+    final combined = formatCombinedDefectNames(items, forSpeech: true);
+    final capitalized = '${combined[0].toUpperCase()}${combined.substring(1)}';
+    return 'Caution! $capitalized are in your proximity. Slow down.';
+  }
+
   /// Formats natural spoken announcement (e.g. `"Reported pothole ahead in 300 meters."`).
-  static String formatVoiceAlertAnnouncement(double distanceMeters) {
+  static String formatVoiceAlertAnnouncement(
+    double distanceMeters, {
+    String defectName = 'Pothole',
+    Iterable<String>? defectNames,
+  }) {
+    final String label = (defectNames != null && defectNames.isNotEmpty)
+        ? formatCombinedDefectNames(defectNames, forSpeech: true)
+        : defectName.toLowerCase();
     final double clamped = math.max(10.0, distanceMeters);
     if (clamped < 1000.0) {
       int spokenMeters;
@@ -1595,10 +1701,10 @@ class RoutePotholeAdvisor {
       } else {
         spokenMeters = ((clamped / 10.0).round() * 10).clamp(10, 90);
       }
-      return 'Reported pothole ahead in $spokenMeters meters.';
+      return 'Reported $label ahead in $spokenMeters meters.';
     }
     final String km = (clamped / 1000.0).toStringAsFixed(1);
-    return 'Reported pothole ahead in $km kilometers.';
+    return 'Reported $label ahead in $km kilometers.';
   }
 
   /// Suggests an alternate route when another candidate path has strictly fewer
@@ -1689,13 +1795,20 @@ class RoutePotholeAdvisor {
     required List<RouteHazardInput> hazards,
     List<LatLng>? activeRoute,
     bool forceFromRouteStart = false,
+    bool includeAllDefects = false,
     double routeToleranceMeters = RouteCorridorConfig.defaultCorridorMeters,
     double roamingRadiusMeters = 600.0,
     double offRouteUserThresholdMeters =
         RouteCorridorConfig.defaultOffRouteMeters,
   }) {
     final List<RouteHazardInput> eligible = hazards
-        .where((h) => h.isEligibleForPublicRouteCount && h.containsPotholeClass)
+        .where(
+          (h) =>
+              h.isEligibleForPublicRouteCount &&
+              (includeAllDefects
+                  ? h.supportsProximityAlert
+                  : h.containsPotholeClass),
+        )
         .toList(growable: false);
     if (eligible.isEmpty) return null;
 
@@ -1718,9 +1831,12 @@ class RoutePotholeAdvisor {
         }
       }
 
-      final List<RouteHazardEncounter> ahead = index.summary.potholeEncounters
-          .where((e) => (e.chainDistanceMeters - userChainDist) >= -3.0)
-          .toList(growable: false);
+      final List<RouteHazardEncounter> ahead =
+          (includeAllDefects
+                  ? index.defectEncounters
+                  : index.summary.potholeEncounters)
+              .where((e) => (e.chainDistanceMeters - userChainDist) >= -3.0)
+              .toList(growable: false);
       if (ahead.isEmpty) return null;
 
       final first = ahead.first;
@@ -1730,7 +1846,9 @@ class RoutePotholeAdvisor {
       );
       return UpcomingHazardCountdown(
         distanceMeters: aheadMeters,
-        defectName: first.hazard.defectName,
+        defectName: includeAllDefects
+            ? first.hazard.alertDefectName
+            : first.hazard.defectName,
         dpwhCode: first.hazard.dpwhCode,
         barangay: first.hazard.barangay,
         potholeCount: first.hazard.resolvedPotholeDetectionCount > 0
@@ -1740,7 +1858,9 @@ class RoutePotholeAdvisor {
         location: first.hazard.location,
         encounterId: first.encounterId,
         remainingOnRoute: ahead.map((e) => e.canonicalKey).toSet().length,
-        totalOnRoute: index.summary.distinctPotholeCount,
+        totalOnRoute: includeAllDefects
+            ? index.defectEncounters.map((e) => e.canonicalKey).toSet().length
+            : index.summary.distinctPotholeCount,
       );
     }
 
@@ -1753,7 +1873,7 @@ class RoutePotholeAdvisor {
         minDist = d;
         nearest = UpcomingHazardCountdown(
           distanceMeters: d,
-          defectName: h.defectName,
+          defectName: includeAllDefects ? h.alertDefectName : h.defectName,
           dpwhCode: h.dpwhCode,
           barangay: h.barangay,
           potholeCount: h.potholeCount,

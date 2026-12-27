@@ -73,13 +73,13 @@ class LiveDetectionBuffer {
       _tracks.where((track) => now.difference(track.seenAt) < trackHold).length;
 
   Duration? untilExpiry(DateTime now) {
-    final deadlines = [
-      if (_snapshot != null) _snapshot!.detectedAt.add(hold),
-      ..._tracks.map((track) => track.seenAt.add(trackHold)),
-    ];
-    if (deadlines.isEmpty) return null;
-    deadlines.sort();
-    final remaining = deadlines.first.difference(now);
+    var next = _snapshot?.detectedAt.add(hold);
+    for (final track in _tracks) {
+      final deadline = track.seenAt.add(trackHold);
+      if (next == null || deadline.isBefore(next)) next = deadline;
+    }
+    if (next == null) return null;
+    final remaining = next.difference(now);
     return remaining.isNegative ? Duration.zero : remaining;
   }
 

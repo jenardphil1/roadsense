@@ -35,17 +35,17 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   image_picker: ^1.1.2
+  image: ^4.3.0
   camera: ^0.11.4
   flutter_vision:
     path: third_party/flutter_vision
   flutter_map: ^8.3.0
-  maplibre: ^0.4.0
   latlong2: ^0.9.1
   geolocator: ^14.0.2
   path_provider: ^2.1.4
   path: ^1.9.0
   flutter_tts: ^4.2.2
-  http: ^1.2.2
+  http: ^1.5.0
   flutter_compass: ^0.8.0
   firebase_core: ^3.1.0
   cloud_firestore: ^5.0.1
@@ -57,6 +57,9 @@ dependencies:
   flutter_local_notifications: ^19.0.0
   uuid: ^4.5.1
   connectivity_plus: ^6.1.1
+  excel: 4.0.6
+  archive: ^3.6.1
+  xml: ^6.6.1
 
 dev_dependencies:
   integration_test:
@@ -77,12 +80,24 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  # Bundle the app typeface so the web renderer can draw text offline.
+  fonts:
+    - family: Roboto
+      fonts:
+        - asset: fonts/Roboto-Regular.ttf
+        - asset: fonts/Roboto-Bold.ttf
+          weight: 700
+
   # To add assets to your application, add an assets section, like this:
   assets:
     - assets/branding/
-    - assets/dpwh_thesis_optimized/live_backbone.tflite
-    - assets/dpwh_thesis_optimized/live_head.tflite
-    - assets/dpwh_thesis_optimized/best_float16.tflite
+    # Camera inference runs on device. Omit the models from web releases.
+    - path: assets/dpwh_thesis_optimized/live_backbone.tflite
+      platforms: [android, ios, linux, macos, windows]
+    - path: assets/dpwh_thesis_optimized/live_head.tflite
+      platforms: [android, ios, linux, macos, windows]
+    - path: assets/dpwh_thesis_optimized/best_float16.tflite
+      platforms: [android, ios, linux, macos, windows]
     - assets/dpwh_thesis_optimized/labels.txt
     - assets/dpwh_thesis_optimized/dpwh_metadata.json
 

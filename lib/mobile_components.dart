@@ -87,10 +87,11 @@ class MobileStatusMeta {
 
   static MobileStatusMeta forReportStatus(String status, bool isDark) {
     switch (status.trim().toLowerCase()) {
+      case 'fixed':
       case 'approved':
         final fg = isDark ? const Color(0xFF34D399) : const Color(0xFF047857);
         return MobileStatusMeta(
-          label: 'Approved',
+          label: status.trim().toLowerCase() == 'fixed' ? 'Fixed' : 'Approved',
           icon: Icons.check_circle_rounded,
           color: fg,
           backgroundColor: isDark

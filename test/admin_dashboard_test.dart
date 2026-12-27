@@ -1,7 +1,4 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:my_flutter_app/admin_barangay_insights_view.dart';
@@ -15,6 +12,8 @@ import 'package:my_flutter_app/admin_trash_view.dart';
 import 'package:my_flutter_app/admin_users_settings_view.dart';
 import 'package:my_flutter_app/approval_priority.dart';
 import 'package:my_flutter_app/web_design.dart';
+
+import 'test_fonts.dart';
 
 AdminReportRow _makeRow({
   required String id,
@@ -33,6 +32,7 @@ AdminReportRow _makeRow({
   String note = '',
   String rejectionReason = '',
   String reporterEmail = 'surveyor@example.com',
+  String imageUrl = '',
 }) {
   return AdminReportRow.fromMap(id, {
     'status': status,
@@ -54,6 +54,7 @@ AdminReportRow _makeRow({
     if (rejectionReason.isNotEmpty) 'rejectionReason': rejectionReason,
     'reporterName': 'Field Surveyor',
     'reporterEmail': reporterEmail,
+    'imageUrl': imageUrl,
   });
 }
 
@@ -95,21 +96,82 @@ ReportPriority _makePriority(
 }
 
 void main() {
+  test(
+    'street filter stays within the chosen Poblacion and resets on area change',
+    () {
+      AdminReportRow report(
+        String id,
+        String city,
+        Map<String, String> address,
+      ) => AdminReportRow.fromMap(id, {
+        'status': 'pending',
+        'barangay': 'Poblacion',
+        'city': city,
+        ...address,
+      });
+      final rows = [
+        report('photo', 'Santa Maria', {'roadName': 'Mercado Street'}),
+        report('legacy', 'Santa Maria', {
+          'formattedAddress': 'Mercado Street, Poblacion',
+        }),
+        report('alias', 'Santa Maria', {'streetName': 'MERCADO STREET'}),
+        report('other-road', 'Santa Maria', {'roadName': 'Laurel Road'}),
+        report('other-town', 'Pandi', {'roadName': 'Mercado Street'}),
+        report('unnamed', 'Santa Maria', {}),
+      ];
+      final area = AdminReportFilter(
+        barangayFilterKey: rows.first.canonicalBarangayKey,
+        barangayCity: 'santa maria',
+      );
+      final street = area.copyWith(street: 'mercado street');
+      expect(
+        filterAndSortAdminRows(rows, filter: street).map((r) => r.id),
+        unorderedEquals(['photo', 'legacy', 'alias']),
+      );
+      expect(
+        filterAndSortAdminRows(
+          rows,
+          filter: street.copyWith(clearStreet: true),
+        ),
+        hasLength(5),
+      );
+      final otherTown = street.copyWith(
+        barangayFilterKey: area.barangayFilterKey,
+        barangayCity: 'pandi',
+      );
+      expect(otherTown.street, isNull);
+      expect(
+        filterAndSortAdminRows(rows, filter: otherTown).single.id,
+        'other-town',
+      );
+    },
+  );
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  setUpAll(() async {
-    final font = File('C:/Windows/Fonts/arial.ttf');
-    if (await font.exists()) {
-      final bytes = await font.readAsBytes();
-      for (final family in ['Roboto', 'monospace']) {
-        final loader = FontLoader(family)
-          ..addFont(Future.value(ByteData.sublistView(bytes)));
-        await loader.load();
-      }
-    }
-  });
+  setUpAll(loadTestFonts);
 
   group('AdminReportQuery domain rules', () {
+    test(
+      'existing crack reports show the current maintenance recommendation',
+      () {
+        for (final defect in [
+          'Longitudinal crack',
+          'Transverse crack',
+          'CODE 12',
+        ]) {
+          final row = AdminReportRow.fromMap(defect, {
+            'primaryDefect': defect,
+            'primaryDpwhCode': 'CODE 12',
+            'responseTime': 'Routine maintenance / sealing',
+            'correctiveMeasure': 'Crack sealing with elastomeric sealant.',
+          });
+
+          expect(row.responseTime, '3 working days');
+          expect(row.correctiveMeasure, 'Seal the crack with asphalt sealant.');
+        }
+      },
+    );
+
     test(
       'separates missing severity from medium and keeps unassessed last in both sort orders',
       () {
@@ -446,6 +508,99 @@ void main() {
       );
     }
 
+    testWidgets('Trash shows archive history and searches report details', (
+      tester,
+    ) async {
+      const size = Size(390, 844);
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final older = _makeRow(id: 'older-trash', status: 'deleted');
+      final newer = AdminReportRow.fromMap('recent-trash', {
+        ..._makeRow(id: 'recent-trash', status: 'deleted').rawData,
+        'formattedAddress': 'Tindalo Street, Santa Maria',
+        'deletedAt': DateTime(2026, 11, 24, 10, 30),
+        'deletedBy': 'admin@example.com',
+        'previousStatus': 'approved',
+        'gpsAccuracyMeters': 7.5,
+        'imageUrl': 'https://example.com/report-evidence.jpg',
+      });
+      await tester.pumpWidget(
+        wrapViewport(
+          size: size,
+          textScale: 1.4,
+          child: AdminTrashView(trashedRows: [older, newer]),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final recentCard = find.byKey(const ValueKey('recent-trash'));
+      expect(
+        tester.getTopLeft(recentCard).dy,
+        lessThan(
+          tester.getTopLeft(find.byKey(const ValueKey('older-trash'))).dy,
+        ),
+      );
+      expect(find.text('Restore to Approved'), findsOneWidget);
+      expect(find.textContaining('Nov 24, 2026'), findsOneWidget);
+      expect(find.textContaining('Reported by Field Surveyor'), findsWidgets);
+      expect(
+        find.descendant(of: recentCard, matching: find.byType(Image)),
+        findsOneWidget,
+      );
+
+      await tester.enterText(
+        find.byType(TextField),
+        'tindalo admin@example.com',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1 of 2 trashed reports'), findsOneWidget);
+      expect(find.byKey(const ValueKey('older-trash')), findsNothing);
+      await tester.tap(find.text('View details'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AdminReportInspectorPanel), findsOneWidget);
+      expect(find.text('Moved by'), findsOneWidget);
+      expect(find.text('GPS accuracy'), findsOneWidget);
+      expect(find.text('Approve'), findsNothing);
+      await tester.tap(find.byTooltip('Close details'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Delete matches (1)'));
+      await tester.pumpAndSettle();
+      expect(find.text('Delete matching reports?'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(recentCard, findsOneWidget);
+
+      const shortSize = Size(390, 300);
+      tester.view.physicalSize = shortSize;
+      await tester.pumpWidget(
+        wrapViewport(
+          size: shortSize,
+          textScale: 1.4,
+          child: AdminTrashView(trashedRows: [older, newer]),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final detailsButton = find.descendant(
+        of: recentCard,
+        matching: find.text('View details'),
+      );
+      await tester.scrollUntilVisible(
+        detailsButton,
+        80,
+        scrollable: find
+            .descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      expect(detailsButton.hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets(
       'queue selection fits the available panel beside an admin sidebar',
       (tester) async {
@@ -595,6 +750,76 @@ void main() {
       );
     }
 
+    for (final size in [const Size(390, 844), const Size(700, 280)]) {
+      testWidgets('admin map shows defect totals and class mix at $size', (
+        tester,
+      ) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final mixed = AdminReportRow.fromMap('mixed', {
+          ..._makeRow(id: 'mixed', status: 'approved').rawData,
+          'modelId': 'dpwh-v3-yolov8s',
+          'potholeCount': 3,
+          'detections': [
+            {'className': 'Pothole'},
+            {'className': 'Pothole'},
+            {'classId': 3},
+          ],
+        });
+        final older = AdminReportRow.fromMap('older', {
+          ..._makeRow(
+            id: 'older',
+            status: 'approved',
+            defect: 'Longitudinal crack',
+            dpwhCode: 'CODE 12',
+            lat: 14.81975,
+            confidence: null,
+          ).rawData,
+          'potholeCount': 3,
+        });
+
+        await tester.pumpWidget(
+          wrapViewport(
+            size: size,
+            child: AdminMapView(
+              activeRows: [mixed, older, _makeRow(id: 'pending')],
+              priorities: const {},
+              filter: const AdminReportFilter(
+                statuses: {AdminReportStatus.approved},
+              ),
+              onFilterChanged: (_) {},
+              selectedReportId: null,
+              onSelectReportId: (_) {},
+              requestedFocusLocation: mixed.location,
+              focusRequestNonce: 0,
+              onSoftDelete: (_) async {},
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(find.text('6'), findsOneWidget);
+        expect(find.byIcon(Icons.layers_rounded), findsOneWidget);
+        final marker = find.byWidgetPredicate(
+          (w) =>
+              w is Tooltip &&
+              w.message?.startsWith('Expand 6 reported defects in 2 reports.') ==
+                  true,
+        );
+        expect(marker.hitTestable(), findsOneWidget);
+
+        await tester.tap(marker);
+        await tester.pumpAndSettle();
+        expect(find.text('6 reported defects in 2 reports'), findsOneWidget);
+        expect(find.text('Pothole: 2'), findsOneWidget);
+        expect(find.text('Longitudinal crack: 3'), findsOneWidget);
+        expect(find.text('Transverse crack: 1'), findsOneWidget);
+        expect(find.byTooltip('Collapse nearby reports'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      });
+    }
+
     for (final size in [
       const Size(1440, 900),
       const Size(1024, 768),
@@ -632,9 +857,9 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          expect(find.text('PENDING REVIEW'), findsOneWidget);
-          expect(find.text('REJECTED'), findsOneWidget);
-          expect(find.textContaining('Offline Test Set'), findsOneWidget);
+          expect(find.text('Pending Review'), findsOneWidget);
+          expect(find.text('Dismissed'), findsOneWidget);
+          expect(find.text('Road Hazard Dashboard'), findsOneWidget);
           expect(tester.takeException(), isNull);
 
           await tester.pumpWidget(
@@ -667,6 +892,62 @@ void main() {
         },
       );
     }
+
+    testWidgets(
+      'a swipe on queue filters reveals report actions on a short phone',
+      (tester) async {
+        const evidenceUrl = 'https://example.com/evidence.jpg';
+        const size = Size(360, 570);
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.pumpWidget(
+          wrapViewport(
+            size: size,
+            child: AdminReviewQueueView(
+              activeRows: [_makeRow(id: 'photo-report', imageUrl: evidenceUrl)],
+              priorities: priorities,
+              filter: const AdminReportFilter(statuses: {}),
+              onFilterChanged: (_) {},
+              selectedReportId: null,
+              onSelectReportId: (_) {},
+              isSuperAdmin: true,
+              adminPosition: null,
+              isFetchingAdminPosition: false,
+              onRequestAdminPosition: () {},
+              onLocateOnMap: (_, _) {},
+              onSoftDelete: (_) async {},
+              onBulkSoftDelete: (_) async => 0,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final pending = find.textContaining('Pending (').hitTestable();
+        expect(pending, findsOneWidget);
+        await tester.drag(pending, const Offset(0, -360));
+        await tester.pumpAndSettle();
+        expect(pending, findsNothing);
+        final photo = find.byWidgetPredicate(
+          (widget) =>
+              widget is Image &&
+              widget.image is NetworkImage &&
+              (widget.image as NetworkImage).url == evidenceUrl,
+        );
+        expect(photo, findsOneWidget);
+        expect(tester.getSize(photo), const Size.square(86));
+        final inspect = find.text('Inspect').hitTestable();
+        final queue = find.byType(CustomScrollView);
+        for (var i = 0; i < 5 && inspect.evaluate().isEmpty; i++) {
+          await tester.drag(queue, const Offset(0, -200));
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(inspect.first);
+        await tester.pumpAndSettle();
+        expect(find.byType(AdminReportInspectorPanel), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets(
       'Inspector, Barangay Insights, Trash & Role-Restricted Settings work cleanly at 2x text size',
@@ -752,7 +1033,7 @@ void main() {
           find.textContaining('Restricted by backend rules'),
           findsOneWidget,
         );
-        expect(find.textContaining('Download CSV'), findsOneWidget);
+        expect(find.textContaining('Download Excel'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

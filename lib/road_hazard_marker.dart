@@ -457,7 +457,9 @@ class RoadHazardMarker extends StatelessWidget {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cls = DpwhStandards.classify(primaryDefect);
     final classColor = _colorForClass(cls, dark);
-    final color = status == 'pending'
+    final color = status == 'fixed'
+        ? (dark && !compact ? const Color(0xFF34D399) : const Color(0xFF047857))
+        : status == 'pending'
         ? const Color(0xFFF59E0B)
         : status == 'rejected'
         ? Colors.grey
@@ -490,9 +492,9 @@ class RoadHazardMarker extends StatelessWidget {
         ],
       ),
       child: Center(
-        child: status == 'rejected'
+        child: status == 'rejected' || status == 'fixed'
             ? Icon(
-                Icons.block_rounded,
+                status == 'fixed' ? Icons.done_rounded : Icons.block_rounded,
                 size: (size * .52).clamp(10.0, 26.0),
                 color: glyphColor,
               )

@@ -177,6 +177,8 @@ class WebDesign {
   /// so a typo never renders as "approved".
   static StatusTone toneOf(String? status) {
     switch (status) {
+      case 'fixed':
+        return StatusTone.info;
       case 'approved':
         return StatusTone.approved;
       case 'rejected':

@@ -1,3 +1,5 @@
+import 'report_repair_button.dart';
+import 'repair_photos.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
@@ -1120,6 +1122,7 @@ class WebMapFilterControls extends StatelessWidget {
             children: [
               for (final st in const [
                 ('approved', 'Approved'),
+                ('fixed', 'Fixed'),
                 ('pending', 'Pending review'),
               ])
                 FilterChip(
@@ -1408,6 +1411,11 @@ class WebReportDetailPanel extends StatelessWidget {
                     imageUrl: report.imageUrl,
                     onTapFullPhoto: onViewFullPhoto,
                   ),
+                  if (report.normalizedStatus == 'fixed')
+                    RepairPhotosButton(
+                      photos: report.repairPhotos,
+                      original: report.imageUrl,
+                    ),
                   const SizedBox(height: WebDesign.space3),
                   // Primary action
                   SizedBox(
@@ -1472,7 +1480,6 @@ class WebReportDetailPanel extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: WebDesign.space3),
-                  // DPWH Guidelines
                   WebCard(
                     padding: const EdgeInsets.all(WebDesign.space3),
                     elevated: false,
@@ -1487,6 +1494,8 @@ class WebReportDetailPanel extends StatelessWidget {
                             color: WebDesign.textPrimary(isDark),
                           ),
                         ),
+                        const SizedBox(height: WebDesign.space2),
+                        _kvRow(context, 'Target response', report.responseTime),
                       ],
                     ),
                   ),
@@ -1556,29 +1565,34 @@ class WebReportDetailPanel extends StatelessWidget {
                     const SizedBox(height: WebDesign.space4),
                     const Eyebrow('MODERATOR ACTIONS'),
                     const SizedBox(height: WebDesign.space2),
-                    Row(
+                    Wrap(
+                      spacing: WebDesign.space2,
+                      runSpacing: WebDesign.space2,
                       children: [
-                        if (report.normalizedStatus != 'approved')
-                          Expanded(
-                            child: ElevatedButton.icon(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: WebDesign.approveAction,
-                              ),
-                              onPressed: () => onAdminModerate!('approved'),
-                              icon: const Icon(Icons.check_rounded, size: 17),
-                              label: const Text('Approve'),
-                            ),
+                        if (report.normalizedStatus == 'approved' ||
+                            report.normalizedStatus == 'fixed')
+                          ReportRepairButton(
+                            key: ValueKey(report.docId),
+                            reportId: report.docId,
+                            originalPhoto: report.imageUrl,
+                            fixed: report.normalizedStatus == 'fixed',
                           ),
                         if (report.normalizedStatus != 'approved' &&
-                            report.normalizedStatus != 'rejected')
-                          const SizedBox(width: WebDesign.space2),
-                        if (report.normalizedStatus != 'rejected')
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () => onAdminModerate!('rejected'),
-                              icon: const Icon(Icons.close_rounded, size: 17),
-                              label: const Text('Reject'),
+                            report.normalizedStatus != 'fixed')
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: WebDesign.approveAction,
                             ),
+                            onPressed: () => onAdminModerate!('approved'),
+                            icon: const Icon(Icons.check_rounded, size: 17),
+                            label: const Text('Approve'),
+                          ),
+                        if (report.normalizedStatus != 'rejected' &&
+                            report.normalizedStatus != 'fixed')
+                          OutlinedButton.icon(
+                            onPressed: () => onAdminModerate!('rejected'),
+                            icon: const Icon(Icons.close_rounded, size: 17),
+                            label: const Text('Reject'),
                           ),
                       ],
                     ),

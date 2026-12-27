@@ -10,6 +10,7 @@ import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:my_flutter_app/app_design.dart';
+import 'package:my_flutter_app/data_saver.dart';
 import 'package:my_flutter_app/dpwh_standards.dart';
 import 'package:my_flutter_app/developer_markers.dart';
 import 'package:my_flutter_app/app_settings.dart';
@@ -192,6 +193,7 @@ Map<String, dynamic> _mockOsrmPayload() {
 }
 
 class _TestHttpOverrides extends HttpOverrides {
+  static Future<HttpClientResponse> Function(Uri)? search;
   static bool failOsrmRequests = false;
   static bool useLongCorridorRoute = false;
 
@@ -253,6 +255,10 @@ class _FakeHttpRequest implements HttpClientRequest {
   @override
   Future<HttpClientResponse> close() async {
     final host = uri.host.toLowerCase();
+    if (host == 'nominatim.openstreetmap.org' && uri.path == '/search' &&
+        _TestHttpOverrides.search != null) {
+      return _TestHttpOverrides.search!(uri);
+    }
     if (host.contains('router.project-osrm.org') ||
         host.contains('routing.openstreetmap.de')) {
       if (_TestHttpOverrides.failOsrmRequests) {
@@ -521,6 +527,95 @@ void main() {
     ];
   }
 
+  Future<void> openMobileSearch(WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppDesign.buildTheme(isDark: false),
+        home: const Scaffold(body: mobile_map.MapScreen(detectedPotholes: [])),
+      ),
+    );
+    await _pumpFrames(tester);
+    await tester.tap(find.text('Search place, barangay...'));
+    await _pumpFrames(tester);
+  }
+
+  testWidgets('Mobile autocomplete uses the local barangay list offline', (
+    tester,
+  ) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('dev.fluttercommunity.plus/connectivity'),
+          (call) async => ['none'],
+        );
+    var lookups = 0;
+    _TestHttpOverrides.search = (uri) async {
+      lookups++;
+      return _FakeHttpResponse(200, utf8.encode('[]'), 'application/json');
+    };
+    addTearDown(() => _TestHttpOverrides.search = null);
+    await openMobileSearch(tester);
+    await tester.enterText(find.byType(TextField), 'Caypombo');
+    await _pumpFrames(tester);
+    expect(find.text('Barangay Caypombo'), findsOneWidget);
+    expect(find.text('Searching road reports and places...'), findsNothing);
+    expect(lookups, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Mobile autocomplete ignores late results and cleared input', (
+    tester,
+  ) async {
+    // This test exercises Nominatim, an optional secondary provider.
+    final previous = DataSaver.instance.value;
+    addTearDown(() => DataSaver.instance.value = previous);
+    DataSaver.instance.value = false;
+    final old = Completer<void>();
+    final queries = <String>[];
+    _TestHttpOverrides.search = (uri) async {
+      final query = uri.queryParameters['q']!;
+      queries.add(query);
+      if (query == 'older') await old.future;
+      final data = [
+        {
+          'lat': '14.82',
+          'lon': '120.96',
+          'name': 'Result for $query',
+          'display_name': 'Bulacan',
+        },
+      ];
+      return _FakeHttpResponse(
+        200,
+        utf8.encode(jsonEncode(data)),
+        'application/json',
+      );
+    };
+    addTearDown(() => _TestHttpOverrides.search = null);
+    await openMobileSearch(tester);
+    final input = find.byType(TextField);
+    await tester.enterText(input, 'o');
+    await _pumpFrames(tester);
+    expect(queries, isEmpty);
+    await tester.enterText(input, 'older');
+    await _pumpFrames(tester);
+    await tester.enterText(input, 'newer');
+    await _pumpFrames(tester);
+    expect(queries, ['older', 'newer']);
+    expect(find.text('Result for newer'), findsOneWidget);
+    old.complete();
+    await _pumpFrames(tester);
+    expect(find.text('Result for older'), findsNothing);
+    expect(find.text('Result for newer'), findsOneWidget);
+
+    await tester.enterText(input, 'discard');
+    await tester.pump();
+    expect(find.text('Result for newer'), findsNothing);
+    await tester.tap(find.byTooltip('Clear search').last);
+    await _pumpFrames(tester);
+    expect(queries, ['older', 'newer']);
+    expect(find.text('Result for discard'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'live maps exclude built-in samples and gate local developer markers',
     (tester) async {
@@ -609,6 +704,61 @@ void main() {
         await _pumpFrames(tester, count: 2);
       }
       await DeveloperMarkers.instance.remove(id);
+    },
+  );
+
+  testWidgets(
+    'Web map opens a repair separately from a live hazard at the same spot',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      final key = GlobalKey<web_map.MapScreenState>();
+      const location = LatLng(14.829, 120.9635);
+      final requests = <bool>[];
+      final selections = <String?>[];
+      web_map.PotholeMarker marker(String id, String status) =>
+          web_map.PotholeMarker(
+            docId: id,
+            location: location,
+            imagePath: '',
+            status: status,
+            isResolved: status == 'fixed',
+            timestamp: DateTime(2026),
+          );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: web_map.MapScreen(
+              key: key,
+              detectedPotholes: [marker('live', 'approved')],
+              fixedReports: [marker('repair', 'fixed')],
+              onShowFixedReports: requests.add,
+              onSelectedReportChanged: selections.add,
+            ),
+          ),
+        ),
+      );
+      await _pumpFrames(tester, count: 6);
+      expect(requests, isEmpty);
+      key.currentState!.locatePothole(location, 'repair', {'status': 'fixed'});
+      await _pumpFrames(tester, count: 10);
+      expect(selections.last, 'repair');
+      expect(requests, [true]);
+      expect(find.text('FIXED'), findsWidgets);
+      expect(find.text('PENDING REVIEW'), findsNothing);
+      expect(find.byKey(const ValueKey('detected_repair')), findsOneWidget);
+      expect(find.byKey(const ValueKey('detected_live')), findsNothing);
+      key.currentState!.locatePothole(location, 'live', {'status': 'approved'});
+      await _pumpFrames(tester, count: 10);
+      expect(selections.last, 'live');
+      expect(requests, [true, false]);
+      expect(find.byKey(const ValueKey('detected_repair')), findsNothing);
+      expect(find.byKey(const ValueKey('detected_live')), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
@@ -817,6 +967,15 @@ void main() {
       await tester.pumpWidget(mapWith(marker));
       await _pumpFrames(tester, count: 30);
       expect(find.text('Pothole ahead'), findsOneWidget);
+      expect(find.textContaining('In your proximity'), findsOneWidget);
+      expect(find.textContaining('severity'), findsNothing);
+      final banner = find.byKey(
+        const ValueKey('prominent-road-defect-warning'),
+      );
+      final decoration =
+          tester.widget<Container>(banner).decoration! as BoxDecoration;
+      expect(decoration.color, const Color(0xFFFFF1F2));
+      expect(tester.getSize(banner).height, inInclusiveRange(60, 72));
 
       final mapBefore = tester.widget<FlutterMap>(find.byType(FlutterMap));
       final centerBefore = mapBefore.mapController!.camera.center;
@@ -849,7 +1008,7 @@ void main() {
           Offset(dismissal == 'swipe left' ? -180 : 180, 0),
         );
       } else {
-        await tester.tap(find.bySemanticsLabel('Dismiss pothole warning'));
+        await tester.tap(find.byTooltip('Dismiss road warning'));
       }
       await tester.pump();
       expect(find.text('Pothole ahead'), findsNothing);
@@ -875,7 +1034,280 @@ void main() {
   }
 
   testWidgets(
-    'Mobile MapScreen renders Selected route summary, Compare routes sheet, and upper driving alert with mute toggle',
+    'Mobile proximity speech warns once across overlapping defects and GPS jitter',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final settings = AppSettings.instance;
+      final previousRadius = settings.mobileProximityDistanceMeters;
+      settings.mobileProximityDistanceMeters = 20;
+      addTearDown(
+        () => settings.mobileProximityDistanceMeters = previousRadius,
+      );
+      MockStreamHandlerEventSink? fixes;
+      tester.binding.defaultBinaryMessenger.setMockStreamHandler(
+        const EventChannel('flutter.baseflow.com/geolocator_updates'),
+        MockStreamHandler.inline(
+          onListen: (_, sink) {
+            fixes = sink;
+          },
+        ),
+      );
+      const latitude = 14.8197;
+      const longitude = 120.9575;
+      double latitudeAt(double meters) => latitude + meters / 110650;
+      mobile_map.PotholeMarker marker(
+        String id,
+        double meters,
+        String defect,
+      ) => mobile_map.PotholeMarker(
+        docId: id,
+        location: LatLng(latitudeAt(meters), longitude),
+        imagePath: '',
+        timestamp: DateTime(2026),
+        status: 'approved',
+        primaryDefect: defect,
+      );
+
+      var fixTime = DateTime.now();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppDesign.buildTheme(isDark: false),
+          home: Scaffold(
+            body: mobile_map.MapScreen(
+              gpsClock: () => fixTime,
+              detectedPotholes: [
+                marker('pothole', 49, 'Pothole'),
+                marker('crack', 64, 'Alligator crack'),
+              ],
+            ),
+          ),
+        ),
+      );
+      await _pumpFrames(tester, count: 24);
+      expect(fixes, isNotNull);
+      Future<void> moveTo(double meters) async {
+        fixTime = fixTime.add(const Duration(seconds: 12));
+        fixes!.success({
+          'latitude': latitudeAt(meters),
+          'longitude': longitude,
+          'timestamp': fixTime.millisecondsSinceEpoch,
+          'accuracy': 4.0,
+          'altitude': 12.0,
+          'heading': 0.0,
+          'speed': 8.0,
+          'speed_accuracy': 1.0,
+        });
+        await _pumpFrames(tester, count: 26);
+      }
+
+      await moveTo(49);
+      expect(ttsSpoken, [
+        'Caution! Pothole and alligator crack are in your proximity. Slow down.',
+      ]);
+      await moveTo(64);
+      await moveTo(89); // Outside the 20 m circle, inside the 10 m buffer.
+      await moveTo(64);
+      expect(ttsSpoken, hasLength(1));
+
+      await moveTo(115); // Fully clear before a new approach.
+      await moveTo(64);
+      expect(ttsSpoken, hasLength(2));
+      expect(ttsSpoken.last, startsWith('Caution!'));
+    },
+  );
+
+  testWidgets(
+    'Mobile proximity speech does not repeat an already nearby pothole on Start driving',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppDesign.buildTheme(isDark: false),
+          home: Scaffold(
+            body: mobile_map.MapScreen(
+              detectedPotholes: [
+                mobile_map.PotholeMarker(
+                  docId: 'pothole-at-start',
+                  location: const LatLng(14.81978, 120.95755),
+                  imagePath: '',
+                  timestamp: DateTime(2026),
+                  status: 'approved',
+                  primaryDefect: 'Pothole',
+                  primaryDpwhCode: 'CODE 01',
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await _pumpFrames(tester, count: 24);
+      await tester.tap(find.byTooltip('Directions (Point A to B)'));
+      await _pumpFrames(tester);
+      final destination = find.text('Brgy. Caypombo');
+      await tester.ensureVisible(destination);
+      await tester.tap(destination);
+      await _pumpFrames(tester, count: 20);
+      expect(find.text('Pothole ahead'), findsOneWidget);
+      ttsSpoken.clear();
+
+      await tester.tap(find.text('Start driving').hitTestable());
+      await _pumpFrames(tester, count: 10);
+
+      expect(ttsSpoken, hasLength(1));
+      expect(ttsSpoken.single, startsWith('Navigation started.'));
+      expect(ttsSpoken.single, isNot(contains('Caution')));
+
+      expect(find.byTooltip('Mute voice alerts'), findsOneWidget);
+      await tester.tap(find.byTooltip('Mute voice alerts'));
+      await _pumpFrames(tester, count: 3);
+      expect(find.byTooltip('Unmute voice alerts'), findsOneWidget);
+    },
+  );
+
+  for (final defect in [
+    'Alligator crack',
+    'Longitudinal crack',
+    'Transverse crack',
+  ]) {
+    testWidgets('Mobile roaming warning names $defect', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppDesign.buildTheme(isDark: false),
+          home: Scaffold(
+            body: mobile_map.MapScreen(
+              detectedPotholes: [
+                mobile_map.PotholeMarker(
+                  docId: 'nearby-crack',
+                  location: const LatLng(14.81975, 120.9575),
+                  imagePath: '',
+                  timestamp: DateTime(2026),
+                  status: 'approved',
+                  primaryDefect: defect,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await _pumpFrames(tester, count: 30);
+      expect(find.text('$defect ahead'), findsOneWidget);
+      expect(find.textContaining('In your proximity'), findsOneWidget);
+      expect(find.text('Pothole ahead'), findsNothing);
+    });
+  }
+
+  testWidgets('Mobile route preview counts a local longitudinal crack', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    AppSettings.instance.toggleDevMockMode(true);
+    const markerId = '${DeveloperMarkers.prefix}route-crack';
+    const offRouteId = '${DeveloperMarkers.prefix}off-route-crack';
+    const extraMarkers = [
+      DeveloperMarker(
+        '${DeveloperMarkers.prefix}route-pothole',
+        LatLng(14.829, 120.9632),
+        'Pothole',
+      ),
+      DeveloperMarker(
+        '${DeveloperMarkers.prefix}route-alligator',
+        LatLng(14.834, 120.9660),
+        'Alligator crack',
+      ),
+      DeveloperMarker(
+        '${DeveloperMarkers.prefix}route-transverse',
+        LatLng(14.838, 120.9696),
+        'Transverse crack',
+      ),
+    ];
+    addTearDown(() async {
+      AppSettings.instance.toggleDevMockMode(false);
+      await DeveloperMarkers.instance.remove(markerId);
+      await DeveloperMarkers.instance.remove(offRouteId);
+      for (final marker in extraMarkers) {
+        await DeveloperMarkers.instance.remove(marker.id);
+      }
+    });
+    await DeveloperMarkers.instance.save(
+      const DeveloperMarker(
+        markerId,
+        LatLng(14.8260, 120.9615),
+        'Longitudinal crack',
+      ),
+    );
+    await DeveloperMarkers.instance.save(
+      const DeveloperMarker(
+        offRouteId,
+        LatLng(14.8260, 120.9660),
+        'Longitudinal crack',
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppDesign.buildTheme(isDark: false),
+        home: const Scaffold(body: mobile_map.MapScreen(detectedPotholes: [])),
+      ),
+    );
+    await _pumpFrames(tester);
+    await tester.tap(find.byTooltip('Directions (Point A to B)'));
+    await _pumpFrames(tester);
+    final preset = find.text('Brgy. Caypombo');
+    await tester.ensureVisible(preset);
+    await tester.tap(preset);
+    await _pumpFrames(tester, count: 15);
+
+    final routeMarkers = find.byWidgetPredicate(
+      (widget) =>
+          widget is Semantics && widget.properties.label == 'On selected route',
+    );
+    expect(find.textContaining('1 road defect'), findsWidgets);
+    expect(routeMarkers, findsOneWidget);
+    expect(find.textContaining('1 Longitudinal crack'), findsNothing);
+    expect(find.text('Pothole ahead'), findsNothing);
+    expect(find.text('Longitudinal crack ahead'), findsOneWidget);
+    expect(find.textContaining('No reported defects'), findsNothing);
+
+    for (final marker in extraMarkers) {
+      await DeveloperMarkers.instance.save(marker);
+      await _pumpFrames(tester);
+    }
+    expect(find.textContaining('4 road defects'), findsWidgets);
+    expect(routeMarkers, findsNWidgets(4));
+    expect(find.textContaining('1 Longitudinal crack'), findsNothing);
+    await tester.tap(find.byTooltip('Expand route info'));
+    await _pumpFrames(tester);
+    for (final label in [
+      'pothole',
+      'Alligator crack',
+      'Longitudinal crack',
+      'Transverse crack',
+    ]) {
+      expect(find.textContaining('1 $label'), findsWidgets);
+    }
+    final start = find.text('Start driving').hitTestable();
+    expect(start, findsOneWidget);
+    await tester.tap(start);
+    await _pumpFrames(tester, count: 10);
+    expect(find.textContaining('Next: Longitudinal crack'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Mobile MapScreen renders Selected route and Compare routes and supports rotated endpoint dragging',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -914,11 +1346,13 @@ void main() {
       await tester.tap(caypomboChip);
       await _pumpFrames(tester, count: 10);
 
+      await tester.tap(find.byTooltip('Expand route info'));
+      await _pumpFrames(tester, count: 5);
       // Verify Selected route dock copy, counts, separated defects, and CTAs
       expect(find.text('Selected route'), findsOneWidget);
-      expect(find.textContaining('2 reported potholes'), findsWidgets);
+      expect(find.textContaining('2 potholes'), findsWidgets);
       expect(find.textContaining('3 min ago'), findsOneWidget);
-      expect(find.textContaining('Other defects along route:'), findsOneWidget);
+      expect(find.textContaining('Alligator crack'), findsOneWidget);
       expect(find.text('Find fewer potholes'), findsOneWidget);
       expect(find.textContaining('Compare routes'), findsOneWidget);
       expect(find.text('Start driving'), findsOneWidget);
@@ -938,17 +1372,14 @@ void main() {
       // Select the safer alternative inside Compare routes bottom sheet
       await tester.tap(find.text('Fewer reported potholes').last);
       await _pumpFrames(tester, count: 6);
-      expect(
-        find.textContaining('No reported potholes along this route'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('No reported defects'), findsWidgets);
 
       // Re-open Compare routes to select Fastest (Route 1) so Start driving enters an active pothole route
       await tester.tap(find.textContaining('Compare routes'));
       await _pumpFrames(tester, count: 6);
       await tester.tap(find.text('Fastest').last);
       await _pumpFrames(tester, count: 6);
-      expect(find.textContaining('2 reported potholes'), findsWidgets);
+      expect(find.textContaining('2 potholes'), findsWidgets);
 
       // The marker should follow a viewport gesture even when the map rotates.
       final controller = tester
@@ -980,19 +1411,6 @@ void main() {
         }
       }
 
-      // Start driving -> one green header carries the next hazard distance.
-      await tester.tap(find.text('Start driving'));
-      await _pumpFrames(tester, count: 6);
-
-      expect(find.text('Pothole ahead'), findsNothing);
-      expect(find.textContaining('Next pothole:'), findsOneWidget);
-      expect(find.byTooltip('Mute voice alerts'), findsOneWidget);
-
-      // Tap Mute toggle -> icon flips to unmute & setting flips false
-      await tester.tap(find.byTooltip('Mute voice alerts'));
-      await _pumpFrames(tester, count: 3);
-      expect(AppSettings.instance.mobileVoiceAlertsEnabled, isFalse);
-      expect(find.byTooltip('Unmute voice alerts'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -1353,13 +1771,15 @@ void main() {
       await tester.tap(caypomboChip);
       await _pumpFrames(tester, count: 10);
 
+      await tester.tap(find.byTooltip('Expand route info'));
+      await _pumpFrames(tester, count: 5);
       expect(find.text('Selected route'), findsOneWidget);
-      expect(find.textContaining('2 reported potholes'), findsWidgets);
+      expect(find.textContaining('2 road defects'), findsWidgets);
 
       // 2. New approved report arrives in widget tree -> count refreshes to 3
       await tester.pumpWidget(buildApp([p1, p3Between]));
       await _pumpFrames(tester, count: 6);
-      expect(find.textContaining('3 reported potholes'), findsWidgets);
+      expect(find.textContaining('3 road defects'), findsWidgets);
 
       // 3. Report p1 and corridor-p2 are marked resolved -> count drops from 3 to 1 (p3Between only)
       corridorResolved = true;
@@ -1376,7 +1796,7 @@ void main() {
       );
       await tester.pumpWidget(buildApp([p1Resolved, p3Between]));
       await _pumpFrames(tester, count: 6);
-      expect(find.textContaining('1 reported pothole'), findsWidgets);
+      expect(find.textContaining('1 road defect'), findsWidgets);
 
       // 4. Route recalculation failure (switching to Walk while OSRM fails) preserves active route & summary
       _TestHttpOverrides.failOsrmRequests = true;
@@ -1393,7 +1813,7 @@ void main() {
         findsWidgets,
       );
       expect(find.text('Selected route'), findsOneWidget);
-      expect(find.textContaining('1 reported pothole'), findsWidgets);
+      expect(find.textContaining('1 road defect'), findsWidgets);
       expect(tester.takeException(), isNull);
     },
   );
@@ -1563,6 +1983,8 @@ void main() {
       await tester.tap(caypomboChip);
       await _pumpFrames(tester, count: 12);
 
+      await tester.tap(find.byTooltip('Expand route info'));
+      await _pumpFrames(tester, count: 5);
       expect(find.text('Selected route'), findsOneWidget);
       expect(find.byKey(const ValueKey('detected_mob-r1-p1')), findsOneWidget);
       expect(p2ClusterFinder, findsOneWidget);
@@ -1572,7 +1994,7 @@ void main() {
   );
 
   testWidgets(
-    'web MapScreen counts mixed-defect approved report as pothole and shows ahead banner even without GPS',
+    'web MapScreen shows one route defect total and keeps the pothole alert without GPS',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -1594,11 +2016,12 @@ void main() {
         status: 'approved',
         overallSeverity: 'high',
         potholeCount: 1,
-        primaryDefect: 'Longitudinal crack',
-        primaryDpwhCode: 'CODE 04',
+        primaryDefect: 'Alligator crack',
+        primaryDpwhCode: 'CODE 02',
         detections: const [
-          {'className': 'Longitudinal crack'},
+          {'className': 'Alligator crack'},
           {'className': 'Pothole'},
+          {'className': 'Transverse crack'},
         ],
         barangay: 'San Gabriel',
       );
@@ -1638,17 +2061,145 @@ void main() {
       final summary = mapKey.currentState!.debugActiveRouteSummary;
       expect(summary, isNotNull);
       expect(summary!.distinctPotholeCount, 1);
-      expect(summary.totalOtherDefectsCount, 1);
+      expect(summary.totalOtherDefectsCount, 2);
       expect(mapKey.currentState!.debugP2pHazardCount, 1);
       expect(find.textContaining('Pothole ahead'), findsOneWidget);
-      expect(find.text('1 Pothole'), findsOneWidget);
-      expect(find.text('All Clear'), findsNothing);
+      expect(find.text('3 road defects'), findsOneWidget);
+      expect(find.text('1 Pothole'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
 
   testWidgets(
-    'web MapScreen shows other defects badge when 0 potholes and refreshes on didUpdateWidget metadata change',
+    'Android landscape route sheet fits and scrolls below app chrome',
+    (tester) async {
+      tester.view.physicalSize = const Size(760, 290);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final key = GlobalKey<web_map.MapScreenState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: WebDesign.buildTheme(isDark: false),
+          home: Scaffold(
+            appBar: AppBar(title: const Text('RoadSense')),
+            body: web_map.MapScreen(key: key, detectedPotholes: const []),
+          ),
+        ),
+      );
+      await _pumpFrames(tester, count: 6);
+      const origin = LatLng(14.8190, 120.9550);
+      const destination = LatLng(14.8227, 120.9560);
+      await key.currentState!.debugApplyRoutesForTest(
+        routes: const [
+          [origin, destination],
+        ],
+        durations: const [60],
+        distances: const [420],
+        destination: destination,
+        customOrigin: origin,
+        fitCamera: true,
+      );
+      await _pumpFrames(tester, count: 6);
+
+      final map = find.byType(FlutterMap);
+      final mapRect = tester.getRect(map);
+      final camera = tester.widget<FlutterMap>(map).mapController!.camera;
+      expect(camera.zoom, greaterThan(13));
+      final sheet = find.byKey(const ValueKey('android-landscape-route-sheet'));
+      final summary = find.descendant(
+        of: sheet,
+        matching: find.text('420 m · 1 min · No reported potholes'),
+      );
+      final compactRect = tester.getRect(sheet);
+      expect(compactRect.width, lessThan(mapRect.width / 2));
+      expect(compactRect.height, lessThanOrEqualTo(56));
+      expect(summary.hitTestable(), findsOneWidget);
+
+      await tester.tap(summary);
+      await _pumpFrames(tester, count: 3);
+      final expandedRect = tester.getRect(sheet);
+      expect(expandedRect.width, compactRect.width);
+      expect(expandedRect.top, greaterThan(mapRect.top));
+      expect(expandedRect.bottom, lessThan(mapRect.bottom));
+      final scroller = find.descendant(
+        of: sheet,
+        matching: find.byType(ListView),
+      );
+      final useLocation = find.text('Use current location');
+      await tester.drag(scroller, const Offset(0, -100));
+      await _pumpFrames(tester);
+      expect(useLocation.hitTestable(), findsOneWidget);
+
+      await tester.tap(summary);
+      await _pumpFrames(tester, count: 3);
+      expect(tester.getRect(sheet), compactRect);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Android web route preview leaves room for the scale and map controls',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 620);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final key = GlobalKey<web_map.MapScreenState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: WebDesign.buildTheme(isDark: false),
+          home: Scaffold(
+            body: web_map.MapScreen(key: key, detectedPotholes: const []),
+          ),
+        ),
+      );
+      await _pumpFrames(tester, count: 6);
+      const origin = LatLng(14.8190, 120.9550);
+      const destination = LatLng(14.8280, 120.9550);
+      await key.currentState!.debugApplyRoutesForTest(
+        routes: const [
+          [origin, destination],
+        ],
+        durations: const [240],
+        distances: const [1000],
+        destination: destination,
+        customOrigin: origin,
+        destinationLabel: 'A destination with a very long road name',
+        showP2pPill: true,
+        showRoutePlanner: false,
+      );
+      await _pumpFrames(tester, count: 6);
+      final bottom = find.byKey(const ValueKey('android-web-map-bottom'));
+      final directions = find.descendant(
+        of: bottom,
+        matching: find.text('Directions'),
+      );
+      final scale = tester.getRect(find.byType(MapScaleBar));
+      final more = find.byTooltip('More map controls');
+      expect(directions.hitTestable(), findsOneWidget);
+      expect(
+        find.descendant(
+          of: bottom,
+          matching: find.textContaining('No reported defects'),
+        ),
+        findsOneWidget,
+      );
+      expect(scale.bottom, lessThan(tester.getRect(directions).top));
+      expect(
+        tester.getRect(more).bottom,
+        lessThan(tester.getRect(directions).top),
+      );
+      expect(find.textContaining('No reported potholes ahead'), findsNothing);
+      await tester.tap(more);
+      await _pumpFrames(tester, count: 6);
+      expect(find.text('Heatmap').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'web MapScreen counts crack-only routes and refreshes after a metadata change',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -1719,8 +2270,7 @@ void main() {
         find.textContaining('Other defects: 1 Longitudinal crack'),
         findsOneWidget,
       );
-      expect(find.text('0 Potholes · 1 Defect'), findsOneWidget);
-      expect(find.text('All Clear'), findsNothing);
+      expect(find.text('1 road defect'), findsOneWidget);
 
       // Simulate Firestore/metadata update with identical timestamp & coords adding Pothole class
       final updatedWithPothole = web_map.PotholeMarker(
@@ -1759,7 +2309,7 @@ void main() {
       expect(summaryAfter!.distinctPotholeCount, 1);
       expect(mapKey.currentState!.debugP2pHazardCount, 1);
       expect(find.textContaining('Pothole ahead'), findsOneWidget);
-      expect(find.text('1 Pothole'), findsOneWidget);
+      expect(find.text('2 road defects'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -1943,7 +2493,8 @@ void main() {
       await _pumpFrames(tester, count: 2);
       await tester.tap(find.text('Open Settings'));
       await _pumpFrames(tester, count: 4);
-      final beforeReq = AppSettings.instance.manualPinPickerRequestNotifier.value;
+      final beforeReq =
+          AppSettings.instance.manualPinPickerRequestNotifier.value;
       await tester.ensureVisible(find.text('Pin on map'));
       await tester.tap(find.text('Pin on map'));
       await _pumpFrames(tester, count: 4);
@@ -2075,9 +2626,7 @@ void main() {
 
       await tester.pumpWidget(
         const MaterialApp(
-          home: Scaffold(
-            body: mobile_map.MapScreen(detectedPotholes: []),
-          ),
+          home: Scaffold(body: mobile_map.MapScreen(detectedPotholes: [])),
         ),
       );
       await _pumpFrames(tester, count: 6);
@@ -2097,12 +2646,18 @@ void main() {
       final flutterMap = tester.widget<FlutterMap>(find.byType(FlutterMap));
       expect(flutterMap.options.interactionOptions.flags, InteractiveFlag.all);
       expect(find.text('km/h'), findsOneWidget);
-      expect(find.byKey(const ValueKey('driving_recenter_button')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('driving_recenter_button')),
+        findsNothing,
+      );
 
       // Drag the map to pan camera -> swaps km/h with Re-center
       await tester.drag(find.byType(FlutterMap), const Offset(80, 100));
       await _pumpFrames(tester, count: 4);
-      expect(find.byKey(const ValueKey('driving_recenter_button')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('driving_recenter_button')),
+        findsOneWidget,
+      );
       expect(find.text('Re-center'), findsOneWidget);
       expect(find.text('km/h'), findsNothing);
 
@@ -2110,10 +2665,91 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('driving_recenter_button')));
       await _pumpFrames(tester, count: 4);
       expect(find.text('km/h'), findsOneWidget);
-      expect(find.byKey(const ValueKey('driving_recenter_button')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('driving_recenter_button')),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Mobile driving waits when GPS is away from the chosen Point A', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: mobile_map.MapScreen(detectedPotholes: [])),
+      ),
+    );
+    await _pumpFrames(tester);
+    await tester.tap(find.byTooltip('Directions (Point A to B)'));
+    await _pumpFrames(tester);
+    final preset = find.text('Brgy. Caypombo');
+    await tester.ensureVisible(preset);
+    await tester.tap(preset);
+    await _pumpFrames(tester, count: 15);
+
+    final pointA = find.byKey(const ValueKey('endpoint_pin_1'));
+    expect(pointA.hitTestable(), findsOneWidget);
+    await tester.drag(pointA, const Offset(64, -40));
+    await _pumpFrames(tester, count: 15);
+    await tester.tap(find.text('Start driving'));
+    await _pumpFrames(tester);
+
+    expect(find.textContaining('Point A is'), findsOneWidget);
+    expect(
+      find.textContaining('Go there, then tap Start driving.'),
+      findsOneWidget,
+    );
+    expect(pointA, findsOneWidget);
+    expect(find.text('km/h'), findsNothing);
+
+    final chosenOrigin = tester
+        .widgetList<MarkerLayer>(find.byType(MarkerLayer))
+        .expand((layer) => layer.markers)
+        .firstWhere((marker) => marker.key == const ValueKey('endpoint_pin_1'))
+        .point;
+    await tester.pump(const Duration(seconds: 5));
+    await _pumpFrames(tester);
+    // The simulated jump covers the whole distance in a single GPS sample.
+    // Require confirmation before allowing navigation at the new Point A.
+    Future<void> sendArrival(DateTime timestamp) async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'flutter.baseflow.com/geolocator_updates',
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'latitude': chosenOrigin.latitude,
+          'longitude': chosenOrigin.longitude,
+          'timestamp': timestamp.millisecondsSinceEpoch,
+          'accuracy': 8.0,
+          'altitude': 12.0,
+          'heading': 0.0,
+          'speed': 0.0,
+          'speed_accuracy': 1.0,
+        }),
+        (_) {},
+      );
+      await _pumpFrames(tester);
+    }
+
+    final arrival = DateTime.now();
+    await sendArrival(arrival);
+    await tester.tap(find.text('Start driving').hitTestable());
+    await _pumpFrames(tester);
+    expect(pointA, findsOneWidget);
+    expect(find.text('km/h'), findsNothing);
+    await tester.pump(const Duration(seconds: 5));
+    await _pumpFrames(tester);
+    await sendArrival(arrival.add(const Duration(seconds: 1)));
+    await tester.tap(find.text('Start driving').hitTestable());
+    await _pumpFrames(tester);
+    expect(pointA, findsNothing);
+    expect(find.text('km/h'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'MobileFloatingNavBar & Mobile MapScreen realign cleanly between portrait and landscape',
